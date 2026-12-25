@@ -1,0 +1,18 @@
+/// `ai-dashboard`: every AI plan, key, tool and dollar on one page that runs on your own computer.
+Package {
+    name: "ai-dashboard"
+    src: "src"
+    entry: "ai_dashboard.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

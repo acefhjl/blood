@@ -1,0 +1,270 @@
+/// What the dashboard remembers, and the SQL that keeps it. Everything lives in one SQLite file.
+namespace ai_dashboard
+
+const SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS items(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, provider TEXT NOT NULL, name TEXT NOT NULL,
+  account TEXT NOT NULL, status TEXT NOT NULL, price REAL NOT NULL, cycle TEXT NOT NULL,
+  renews_on TEXT NOT NULL, key_hint TEXT NOT NULL, key_env TEXT NOT NULL, last_used TEXT NOT NULL,
+  url TEXT NOT NULL, notes TEXT NOT NULL, source TEXT NOT NULL, ext_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage(
+  day TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, source TEXT NOT NULL,
+  requests INTEGER NOT NULL, input_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL, cost REAL NOT NULL,
+  PRIMARY KEY(source, day, provider, model));
+CREATE TABLE IF NOT EXISTS meters(
+  source TEXT NOT NULL, label TEXT NOT NULL, unit TEXT NOT NULL, used REAL, cap REAL, remaining REAL,
+  resets_on TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(source, label));
+CREATE TABLE IF NOT EXISTS syncs(
+  source TEXT PRIMARY KEY, at TEXT NOT NULL, ok INTEGER NOT NULL, message TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value REAL NOT NULL);
+"""
+
+/// The `source` of anything the person typed in.
+pub const BY_HAND: str = "you"
+
+/// The fields of a plan, key, tool or project that a person can edit.
+@derive(std.Json, Eq, Show)
+pub struct Draft {
+    pub kind: str,
+    pub provider: str,
+    pub name: str,
+    pub account: str = "",
+    pub status: str = "active",
+    pub price: f64 = 0.0,
+    pub cycle: str = "none",
+    pub renews_on: str = "",
+    pub key_hint: str = "",
+    pub key_env: str = "",
+    pub url: str = "",
+    pub notes: str = "",
+}
+
+/// One plan, key, tool or project. `source` is `you`, or the sync that found it.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Item {
+    pub id: i64,
+    pub kind: str,
+    pub provider: str,
+    pub name: str,
+    pub account: str,
+    pub status: str,
+    pub price: f64,
+    pub cycle: str,
+    pub renews_on: str,
+    pub key_hint: str,
+    pub key_env: str,
+    pub last_used: str,
+    pub url: str,
+    pub notes: str,
+    pub source: str,
+}
+
+/// An API key a provider listed. `hint` is the masked form the provider sends, never the key.
+@derive(Eq, Show)
+pub struct FoundKey {
+    pub ext_id: str,
+    pub name: str,
+    pub account: str,
+    pub status: str,
+    pub hint: str,
+    pub last_used: str,
+}
+
+/// One day of one model from one source. `cost` is in US dollars.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Usage {
+    pub day: str,
+    pub provider: str,
+    pub model: str,
+    pub source: str,
+    pub requests: i64 = 0,
+    pub input_tokens: i64 = 0,
+    pub cached_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cost: f64 = 0.0,
+}
+
+/// A prepaid balance or a quota that runs out.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct Meter {
+    pub source: str,
+    pub label: str,
+    pub unit: str,
+    pub used: Option<f64>,
+    pub cap: Option<f64>,
+    pub remaining: Option<f64>,
+    pub resets_on: str,
+    pub updated_at: str,
+}
+
+/// How the last sync of one source went.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct SyncRun {
+    pub source: str,
+    pub at: str,
+    pub ok: bool,
+    pub message: str,
+}
+
+pub fn init_db() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
+
+priv fn one_of(value: str, allowed: [str]) -> bool {
+    for a in allowed {
+        if a == value { return true }
+    }
+    false
+}
+
+/// The start of a well-known API key format.
+const KEY_PREFIXES: [str; 14] = [
+    "sk-", "sk_", "rk-", "AIza", "AQ.", "gsk_", "xai-", "r8_", "hf_", "pplx-", "key-", "ghp_", "github_pat_", "eyJ",
+]
+
+/// Whether `text` holds something shaped like a whole API key. The dashboard refuses to store one.
+pub fn holds_secret(text: str) -> bool {
+    let word: str = ""
+    for c in text.chars() {
+        let part = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        if part {
+            word.push(std.text.from_scalar(c))
+        } else {
+            if is_secret_word(word) { return true }
+            word = ""
+        }
+    }
+    is_secret_word(word)
+}
+
+priv fn is_secret_word(word: str) -> bool {
+    if word.len() < 20 || word.contains("...") { return false }
+    for prefix in KEY_PREFIXES {
+        if word.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Why `d` can't be saved, in words for the person, or `None` when it can.
+pub fn Draft.problem(d: Draft) -> Option<str> {
+    if !one_of(d.kind, ["plan", "key", "tool", "project"]) { return .Some("Pick plan, key, tool or project.") }
+    if d.name.trim().is_empty() { return .Some("Give it a name.") }
+    if d.provider.trim().is_empty() { return .Some("Say who it is with.") }
+    if !one_of(d.status, ["active", "trial", "paused", "cancelled"]) { return .Some("Pick a status from the list.") }
+    if !one_of(d.cycle, ["none", "weekly", "monthly", "yearly", "once"]) { return .Some("Pick how often it bills.") }
+    if !(d.price >= 0.0 && d.price <= 1_000_000.0) { return .Some("The price must be 0 or more.") }
+    if !d.renews_on.is_empty() && (try std.time.parse_date(d.renews_on)).is_err() {
+        return .Some("The renewal date isn't a real date.")
+    }
+    if !d.url.is_empty() && !d.url.starts_with("https://") && !d.url.starts_with("http://") {
+        return .Some("The link must start with https://.")
+    }
+    if d.key_hint.len() > 12 { return .Some("Only type the last few characters of a key, never the whole key.") }
+    let typed = "${d.name}\n${d.provider}\n${d.account}\n${d.key_env}\n${d.url}\n${d.notes}"
+    if holds_secret(typed) {
+        return .Some("That looks like a whole API key. Keep keys out of the dashboard and type only the last 4 characters.")
+    }
+    .None
+}
+
+pub fn items() -> Vec<Item> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, kind, provider, name, account, status, price, cycle, renews_on, key_hint, key_env, last_used, url, notes, source FROM items ORDER BY provider, name, id".query_as<Item>()?
+}
+
+pub fn add_item(d: Draft) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO items(kind, provider, name, account, status, price, cycle, renews_on, key_hint, key_env, last_used, url, notes, source, ext_id) VALUES(${d.kind}, ${d.provider.trim()}, ${d.name.trim()}, ${d.account}, ${d.status}, ${d.price}, ${d.cycle}, ${d.renews_on}, ${d.key_hint}, ${d.key_env}, '', ${d.url}, ${d.notes}, $BY_HAND, '') RETURNING id".scalar<i64>()?
+}
+
+/// Saves `d` over item `id`. Answers whether the item exists.
+pub fn edit_item(id: i64, d: Draft) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE items SET kind = ${d.kind}, provider = ${d.provider.trim()}, name = ${d.name.trim()}, account = ${d.account}, status = ${d.status}, price = ${d.price}, cycle = ${d.cycle}, renews_on = ${d.renews_on}, key_hint = ${d.key_hint}, key_env = ${d.key_env}, url = ${d.url}, notes = ${d.notes} WHERE id = $id".exec()? > 0
+}
+
+pub fn remove_item(id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM items WHERE id = $id".exec()? > 0
+}
+
+/// Matches the keys a provider listed to the ones already here. The provider owns the name, status,
+/// hint and last use. Notes, links and everything else the person added stay. A key the provider
+/// no longer lists is marked cancelled, so its history isn't lost.
+pub fn put_keys(source: str, provider: str, keys: [FoundKey]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE items SET status = 'cancelled' WHERE source = $source AND kind = 'key'".exec()?
+    for k in keys {
+        let changed = sql"UPDATE items SET name = ${k.name}, account = ${k.account}, status = ${k.status}, key_hint = ${k.hint}, last_used = ${k.last_used} WHERE source = $source AND ext_id = ${k.ext_id}".exec()?
+        if changed == 0 {
+            let _ = sql"INSERT INTO items(kind, provider, name, account, status, price, cycle, renews_on, key_hint, key_env, last_used, url, notes, source, ext_id) VALUES('key', $provider, ${k.name}, ${k.account}, ${k.status}, 0.0, 'none', '', ${k.hint}, '', ${k.last_used}, '', '', $source, ${k.ext_id})".exec()?
+        }
+    }
+}
+
+pub fn usage() -> Vec<Usage> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT day, provider, model, source, requests, input_tokens, cached_tokens, output_tokens, cost FROM usage ORDER BY day, provider, model, source".query_as<Usage>()?
+}
+
+priv fn insert_usage(u: Usage) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO usage(day, provider, model, source, requests, input_tokens, cached_tokens, output_tokens, cost) VALUES(${u.day}, ${u.provider}, ${u.model}, ${u.source}, ${u.requests}, ${u.input_tokens}, ${u.cached_tokens}, ${u.output_tokens}, ${u.cost})".exec()?
+}
+
+/// Replaces everything `source` reported from `since` on. Providers revise recent days, so the
+/// newest answer wins, and older days stay as they were.
+pub fn replace_usage(source: str, since: str, rows: [Usage]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM usage WHERE source = $source AND day >= $since".exec()?
+    for u in rows {
+        if u.day >= since { insert_usage(u)? }
+    }
+}
+
+/// Adds days read from local logs. Tools delete old logs, so a day that shrank keeps its larger,
+/// earlier count.
+pub fn keep_larger_usage(rows: [Usage]) needs { sql.Db } fails { sql.Error } {
+    for u in rows {
+        let had = sql"SELECT requests FROM usage WHERE source = ${u.source} AND day = ${u.day} AND provider = ${u.provider} AND model = ${u.model}".scalar_opt<i64>()?
+        if had is .Some(n) {
+            if n > u.requests { continue }
+            let _ = sql"DELETE FROM usage WHERE source = ${u.source} AND day = ${u.day} AND provider = ${u.provider} AND model = ${u.model}".exec()?
+        }
+        insert_usage(u)?
+    }
+}
+
+/// Saves a charge typed in by hand. Two charges for the same thing on one day add up.
+pub fn add_charge(u: Usage) needs { sql.Db } fails { sql.Error } {
+    let changed = sql"UPDATE usage SET cost = cost + ${u.cost} WHERE source = $BY_HAND AND day = ${u.day} AND provider = ${u.provider} AND model = ${u.model}".exec()?
+    if changed == 0 { insert_usage(u)? }
+}
+
+pub fn remove_manual_usage(day: str, provider: str, model: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM usage WHERE source = $BY_HAND AND day = $day AND provider = $provider AND model = $model".exec()?
+}
+
+pub fn meters() -> Vec<Meter> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT source, label, unit, used, cap, remaining, resets_on, updated_at FROM meters ORDER BY source, label".query_as<Meter>()?
+}
+
+pub fn replace_meters(source: str, rows: [Meter]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM meters WHERE source = $source".exec()?
+    for m in rows {
+        let _ = sql"INSERT INTO meters(source, label, unit, used, cap, remaining, resets_on, updated_at) VALUES(${m.source}, ${m.label}, ${m.unit}, ${m.used}, ${m.cap}, ${m.remaining}, ${m.resets_on}, ${m.updated_at})".exec()?
+    }
+}
+
+pub fn sync_runs() -> Vec<SyncRun> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT source, at, ok, message FROM syncs".query_as<SyncRun>()?
+}
+
+pub fn put_sync_run(r: SyncRun) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM syncs WHERE source = ${r.source}".exec()?
+    let _ = sql"INSERT INTO syncs(source, at, ok, message) VALUES(${r.source}, ${r.at}, ${r.ok}, ${r.message})".exec()?
+}
+
+/// The monthly budget in dollars, or `0` when none is set.
+pub fn budget() -> f64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM settings WHERE name = 'budget'".scalar_opt<f64>()? ?? 0.0
+}
+
+pub fn set_budget(dollars: f64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM settings WHERE name = 'budget'".exec()?
+    let _ = sql"INSERT INTO settings(name, value) VALUES('budget', $dollars)".exec()?
+}

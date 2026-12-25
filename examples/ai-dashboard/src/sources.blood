@@ -1,0 +1,154 @@
+/// Everything that can fill the dashboard by itself, and how a sync runs.
+namespace ai_dashboard
+
+@derive(Copy, Eq)
+pub enum Reads { Anthropic, OpenAi, OpenRouter, DeepSeek, ElevenLabs, ClaudeCode, Codex }
+
+/// A place usage comes from. `env` names the variable that holds its key, or, for a tool's local
+/// logs, the variable that moves the tool's folder. `folder` is that folder under the home folder.
+pub struct Source {
+    pub id: str,
+    pub name: str,
+    pub env: str,
+    pub folder: str = "",
+    pub gives: str,
+    pub setup_url: str = "",
+    pub reads: Reads,
+}
+
+pub fn sources() -> Vec<Source> {
+    [
+        Source {
+            id: "claude-code", name: "Claude Code", env: "CLAUDE_CONFIG_DIR", folder: ".claude",
+            gives: "Tokens by model, from the logs on this computer", reads: .ClaudeCode,
+        },
+        Source {
+            id: "codex", name: "Codex", env: "CODEX_HOME", folder: ".codex",
+            gives: "Tokens by model, from the logs on this computer", reads: .Codex,
+        },
+        Source {
+            id: "anthropic", name: "Claude Console", env: "ANTHROPIC_ADMIN_KEY",
+            gives: "Cost, tokens and API keys", setup_url: "https://platform.claude.com/docs/en/manage-claude/admin-api-keys", reads: .Anthropic,
+        },
+        Source {
+            id: "openai", name: "OpenAI Platform", env: "OPENAI_ADMIN_KEY",
+            gives: "Cost, tokens and API keys", setup_url: "https://developers.openai.com/api/docs/guides/admin-apis", reads: .OpenAi,
+        },
+        Source {
+            id: "openrouter", name: "OpenRouter", env: "OPENROUTER_MANAGEMENT_KEY",
+            gives: "Cost, tokens, credits and API keys", setup_url: "https://openrouter.ai/settings/management-keys", reads: .OpenRouter,
+        },
+        Source {
+            id: "deepseek", name: "DeepSeek", env: "DEEPSEEK_API_KEY",
+            gives: "Balance", setup_url: "https://platform.deepseek.com/api_keys", reads: .DeepSeek,
+        },
+        Source {
+            id: "elevenlabs", name: "ElevenLabs", env: "ELEVENLABS_API_KEY",
+            gives: "Characters used and left", setup_url: "https://elevenlabs.io/app/settings/api-keys", reads: .ElevenLabs,
+        },
+    ]
+}
+
+/// The folder a tool keeps its logs in.
+priv fn log_root(s: Source) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(s.env) is .Some(moved) { return moved }
+    std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", s.folder)
+}
+
+/// Whether a sync of `s` has what it needs: a key in the environment, or a log folder.
+pub fn is_ready(s: Source) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if s.folder.is_empty() { return std.sys.Env.var_non_empty(s.env).is_some() }
+    std.sys.Fs.exists(log_root(s)) ?? false
+}
+
+priv fn read_provider(s: Source) -> Report
+    needs { Fetch, std.sys.Clock, std.sys.Env }
+    fails { FetchError, std.json.Bad }
+{
+    let .Some(raw) = std.sys.Env.var_non_empty(s.env) else {
+        fail FetchError { message: "Set ${s.env} first, then start the dashboard again." }
+    }
+    let key = raw.trim()
+    match s.reads {
+        .Anthropic => read_anthropic(key)?
+        .OpenAi => read_openai(key)?
+        .OpenRouter => read_openrouter(key)?
+        .DeepSeek => read_deepseek(key)?
+        .ElevenLabs => read_elevenlabs(key)?
+        .ClaudeCode | .Codex => fail FetchError { message: "This source reads logs, not a provider." }
+    }
+}
+
+priv fn save(s: Source, r: Report) needs { sql.Db } fails { sql.Error } {
+    replace_usage(s.id, r.since, r.usage)?
+    replace_meters(s.id, r.meters)?
+    if r.keys is .Some(keys) { put_keys(s.id, s.name, keys)? }
+}
+
+/// Syncs `s` and records how it went. A sync that fails changes nothing but that record.
+pub fn sync(s: Source) -> SyncRun
+    needs { sql.Db, Fetch, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { sql.Error }
+{
+    let problem: str = ""
+    match s.reads {
+        .ClaudeCode => keep_logs(read_claude_code(log_root(s)))?
+        .Codex => keep_logs(read_codex(log_root(s)))?
+        _ => {
+            let got: Result<Report, str> = try { .Ok(read_provider(s)?) } catch {
+                FetchError { message } => .Err(message),
+                std.json.Bad { .. } => .Err("${s.name} sent an answer this dashboard doesn't understand."),
+            }
+            match got {
+                .Ok(r) => save_together(s, r)?
+                .Err(message) => { problem = message }
+            }
+        }
+    }
+    let run = SyncRun { source: s.id.clone(), at: now_text(), ok: problem.is_empty(), message: problem }
+    put_sync_run(run)?
+    run
+}
+
+priv fn save_together(s: Source, r: Report) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { save(s, r)? } })?
+}
+
+priv fn keep_logs(rows: [Usage]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { keep_larger_usage(rows)? } })?
+}
+
+/// An API key found in the environment. Only the last four characters leave this function.
+@derive(std.Json, Eq, Show)
+pub struct EnvKey { pub env: str, pub provider: str, pub hint: str }
+
+const KEY_VARS: [(str, str); 24] = [
+    ("ANTHROPIC_API_KEY", "Anthropic"), ("ANTHROPIC_ADMIN_KEY", "Anthropic"),
+    ("OPENAI_API_KEY", "OpenAI"), ("OPENAI_ADMIN_KEY", "OpenAI"),
+    ("GEMINI_API_KEY", "Google"), ("GOOGLE_API_KEY", "Google"),
+    ("OPENROUTER_API_KEY", "OpenRouter"), ("OPENROUTER_MANAGEMENT_KEY", "OpenRouter"),
+    ("DEEPSEEK_API_KEY", "DeepSeek"), ("ELEVENLABS_API_KEY", "ElevenLabs"),
+    ("XAI_API_KEY", "xAI"), ("MISTRAL_API_KEY", "Mistral"), ("GROQ_API_KEY", "Groq"),
+    ("PERPLEXITY_API_KEY", "Perplexity"), ("TOGETHER_API_KEY", "Together AI"),
+    ("FIREWORKS_API_KEY", "Fireworks"), ("COHERE_API_KEY", "Cohere"),
+    ("REPLICATE_API_TOKEN", "Replicate"), ("HF_TOKEN", "Hugging Face"),
+    ("FAL_KEY", "fal"), ("STABILITY_API_KEY", "Stability AI"), ("CURSOR_API_KEY", "Cursor"),
+    ("CEREBRAS_API_KEY", "Cerebras"), ("AZURE_OPENAI_API_KEY", "Azure OpenAI"),
+]
+
+/// The last four characters of `key`, or nothing when that would give away much of it.
+pub fn hint_of(key: str) -> str {
+    let n = key.len()
+    if n < 16 || !key.is_char_boundary(n - 4) { return "" }
+    key[n - 4..n].clone()
+}
+
+pub fn env_keys() -> Vec<EnvKey> needs { std.sys.Env } {
+    let out: Vec<EnvKey> = []
+    for v in KEY_VARS {
+        if std.sys.Env.var_non_empty(v.0) is .Some(key) {
+            out.push(EnvKey { env: v.0.clone(), provider: v.1.clone(), hint: hint_of(key.trim()) })
+        }
+    }
+    out
+}

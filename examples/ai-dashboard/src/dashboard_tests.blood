@@ -1,0 +1,219 @@
+/// Offline tests: provider reports and logs are read from fixtures, storage is in memory, and the
+/// app is called without a socket.
+namespace ai_dashboard
+
+/// Answers each URL that contains a key of `replies`, in order, and fails anything else.
+layer FakeFetch(move replies: Vec<(str, str)>): Fetch {
+    fn get(ask: Ask) -> str fails { FetchError } {
+        for r in replies { if ask.url.contains(r.0) { return r.1.clone() } }
+        fail FetchError { message: "no reply for ${ask.url}" }
+    }
+}
+
+fn close_to(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "Anthropic: cents become dollars, tokens and cost share a row, pages are followed" {
+    let replies: Vec<(str, str)> = [
+        ("page=p2", r#"{"data":[{"starting_at":"2025-08-02T00:00:00Z","results":[{"model":"claude-opus-5-5","uncached_input_tokens":7,"output_tokens":1}]}],"has_more":false,"next_page":null}"#),
+        ("usage_report", r#"{"data":[{"starting_at":"2025-08-01T00:00:00Z","results":[{"model":"claude-opus-5-5","uncached_input_tokens":1500,"cache_creation":{"ephemeral_1h_input_tokens":10,"ephemeral_5m_input_tokens":20},"cache_read_input_tokens":200,"output_tokens":500}]}],"has_more":true,"next_page":"p2"}"#),
+        ("cost_report", r#"{"data":[{"starting_at":"2025-08-01T00:00:00Z","results":[{"amount":"123.5","currency":"USD","model":"claude-opus-5-5","description":"Input"},{"amount":"76.5","currency":"USD","model":"claude-opus-5-5","description":"Output"},{"amount":"100","currency":"USD","model":null,"description":"Web Search Usage"}]}],"has_more":false,"next_page":null}"#),
+        ("api_keys", r#"{"data":[{"id":"k1","name":"Bot","partial_key_hint":"sk-ant-api03-R2D...igAA","status":"active"},{"id":"k2","name":"Old","partial_key_hint":null,"status":"archived"}],"has_more":false,"last_id":"k2"}"#),
+    ]
+    provide { std.sys.Clock.Fixed, FakeFetch(move replies) } {
+        let r = read_anthropic("k")?
+        assert r.usage.len() == 3
+        assert r.usage[0].input_tokens == 1530
+        assert r.usage[0].cached_tokens == 200
+        assert r.usage[0].output_tokens == 500
+        assert close_to(r.usage[0].cost, 2.0)
+        assert r.usage[1].day == "2025-08-02"
+        assert r.usage[2].model == "Web Search Usage"
+        assert close_to(r.usage[2].cost, 1.0)
+        let keys = r.keys ?? []
+        assert keys.len() == 2
+        assert keys[0].status == "active"
+        assert keys[1].status == "cancelled"
+    }
+}
+
+test "OpenAI: line items join their model, cached input isn't counted twice, keys come per project" {
+    let replies: Vec<(str, str)> = [
+        ("/usage/completions", r#"{"data":[{"start_time":1754006400,"results":[{"model":"gpt-x","input_tokens":100,"input_cached_tokens":40,"output_tokens":9,"num_model_requests":3}]}],"has_more":false,"next_page":null}"#),
+        ("/costs", r#"{"data":[{"start_time":1754006400,"results":[{"amount":{"value":0.054,"currency":"usd"},"line_item":"gpt-x, input_tokens"},{"amount":{"value":"0.006","currency":"usd"},"line_item":"gpt-x, output_tokens"}]}],"has_more":false}"#),
+        ("/projects/p1/api_keys", r#"{"data":[{"id":"key_1","name":null,"redacted_value":"sk-abc...def","last_used_at":1754006400}],"has_more":false,"last_id":"key_1"}"#),
+        ("/projects", r#"{"data":[{"id":"p1","name":"Default"}],"has_more":false,"last_id":"p1"}"#),
+    ]
+    provide { std.sys.Clock.Fixed, FakeFetch(move replies) } {
+        let r = read_openai("k")?
+        assert r.usage.len() == 1
+        assert r.usage[0].day == "2025-08-01"
+        assert r.usage[0].model == "gpt-x"
+        assert r.usage[0].input_tokens == 60
+        assert r.usage[0].cached_tokens == 40
+        assert close_to(r.usage[0].cost, 0.06)
+        let keys = r.keys ?? []
+        assert keys[0].name == "Unnamed key"
+        assert keys[0].account == "Default"
+        assert keys[0].last_used == "2025-08-01"
+    }
+}
+
+test "OpenRouter, DeepSeek and ElevenLabs balances" {
+    let replies: Vec<(str, str)> = [
+        ("/credits", r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#),
+        ("/activity", r#"{"data":[{"date":"2025-08-24","model":"openai/gpt-4.1","usage":0.015,"requests":5,"prompt_tokens":50,"completion_tokens":125,"cached_tokens":10}]}"#),
+        ("offset=0", r#"{"data":[{"hash":"h","name":"Main","label":"sk-or-v1-0e6...1c96","disabled":true,"last_used_at":null}]}"#),
+        ("offset=1", r#"{"data":[]}"#),
+        ("deepseek", r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00"}]}"#),
+        ("elevenlabs", r#"{"tier":"starter","character_count":100,"character_limit":30000,"next_character_count_reset_unix":1754006400}"#),
+    ]
+    provide { std.sys.Clock.Fixed, FakeFetch(move replies) } {
+        let o = read_openrouter("k")?
+        assert close_to(o.meters[0].remaining ?? 0.0, 74.75)
+        assert o.usage[0].input_tokens == 40
+        assert (o.keys ?? []).len() == 1
+        let d = read_deepseek("k")?
+        assert d.meters[0].unit == "CNY"
+        assert close_to(d.meters[0].remaining ?? 0.0, 110.0)
+        let e = read_elevenlabs("k")?
+        assert e.meters[0].resets_on == "2025-08-01"
+        assert close_to(e.meters[0].remaining ?? 0.0, 29_900.0)
+    }
+}
+
+test "Claude Code: a streamed or copied reply counts once, with its final output" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/projects/app/sub")?
+        std.sys.write_text("/h/projects/app/a.jsonl", r#"{"type":"user","message":{"content":"talk about \"usage\""}}
+{"type":"assistant","timestamp":"2025-08-01T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"opus","usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":1}}}
+{"type":"assistant","timestamp":"2025-08-01T10:00:01Z","requestId":"r1","message":{"id":"m1","model":"opus","usage":{"input_tokens":5,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":42}}}
+{"type":"assistant","timestamp":"2025-08-01T10:00:02Z","message":{"id":"m9","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}
+{"type":"assistant","timestamp":"2025-08-01T1"#)?
+        std.sys.write_text("/h/projects/app/sub/b.jsonl", r#"{"timestamp":"2025-08-01T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"opus","usage":{"input_tokens":5,"output_tokens":1}}}
+{"timestamp":"2025-08-01T11:00:00Z","requestId":"r2","message":{"id":"m2","model":"opus","usage":{"input_tokens":1,"output_tokens":8}}}"#)?
+        let rows = read_claude_code("/h")
+        assert rows.len() == 1
+        assert rows[0].requests == 2
+        assert rows[0].input_tokens == 16
+        assert rows[0].cached_tokens == 100
+        assert rows[0].output_tokens == 50
+        assert read_claude_code("/missing").len() == 0
+    }
+}
+
+test "Codex: repeated totals are skipped and the model follows the turn" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c/sessions/2025/08/01")?
+        std.sys.write_text("/c/sessions/2025/08/01/rollout.jsonl", r#"{"timestamp":"2025-08-01T10:00:00Z","type":"turn_context","payload":{"model":"gpt-x"}}
+{"timestamp":"2025-08-01T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":null}}
+{"timestamp":"2025-08-01T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":10}}}}
+{"timestamp":"2025-08-01T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":10}}}}"#)?
+        let rows = read_codex("/c")
+        assert rows.len() == 1
+        assert rows[0].model == "gpt-x"
+        assert rows[0].requests == 1
+        assert rows[0].input_tokens == 70
+    }
+}
+
+test "whole keys are refused and masked hints are fine" {
+    assert holds_secret("my key is sk-ant-api03-abcdefghijklmnop, keep it")
+    assert holds_secret("AIzaSyA1234567890abcdefghij")
+    assert !holds_secret("sk-ant-api03-R2D...igAA")
+    assert !holds_secret("the sk-learn project notes")
+    let d = Draft { kind: "key", provider: "OpenAI", name: "x", key_hint: "sk-proj-abcdefgh" }
+    assert d.problem().is_some()
+    assert Draft { kind: "plan", provider: "OpenAI", name: "x", renews_on: "2025-02-30" }.problem().is_some()
+    assert Draft { kind: "plan", provider: "OpenAI", name: "x", renews_on: "2025-02-28" }.problem().is_none()
+    assert hint_of("short") == ""
+    assert hint_of("sk-1234567890abcdWXYZ") == "WXYZ"
+}
+
+test "curl config keeps a key on its own line" {
+    let ok = curl_config(Ask { url: "https://x.test/?a[]=1", headers: ["K: a\"b\\c"] })?
+    assert ok == "url = \"https://x.test/?a[]=1\"\nheader = \"K: a\\\"b\\\\c\"\n"
+    assert (try curl_config(Ask { url: "https://x.test", headers: ["K: a\nurl = \"https://evil.test\""] })).is_err()
+    assert split_reply("{}\n200")? == "{}"
+    assert (try split_reply("{}\n401")).is_err()
+}
+
+fn on_day(day: str, n: i64) -> Usage {
+    Usage { day: day.clone(), provider: "P", model: "m", source: "s", requests: n }
+}
+
+test "a resync replaces its window, keeps history, notes and larger local days" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_db()?
+        replace_usage("s", "2025-01-01", [on_day("2025-01-05", 1), on_day("2025-02-05", 2)])?
+        replace_usage("s", "2025-02-01", [on_day("2025-02-05", 9)])?
+        let rows = usage()?
+        assert rows.len() == 2
+        assert rows[0].requests == 1
+        assert rows[1].requests == 9
+        keep_larger_usage([on_day("2025-02-05", 3), on_day("2025-01-05", 4)])?
+        let kept = usage()?
+        assert kept[0].requests == 4
+        assert kept[1].requests == 9
+
+        let k = FoundKey { ext_id: "1", name: "Bot", account: "", status: "active", hint: "a...b", last_used: "" }
+        put_keys("s", "P", [k.clone()])?
+        let first = items()?
+        let _ = sql"UPDATE items SET notes = 'mine' WHERE id = ${first[0].id}".exec()?
+        k.name = "Bot 2"
+        put_keys("s", "P", [k.clone()])?
+        let second = items()?
+        assert second.len() == 1
+        assert second[0].name == "Bot 2"
+        assert second[0].notes == "mine"
+        put_keys("s", "P", [])?
+        assert items()?[0].status == "cancelled"
+    }
+}
+
+/// Sends one request to the app and returns the raw reply.
+fn send(method: str, path: str, headers: str, body: str) -> str needs { http.App } fails { http.RouteConflict } {
+    let raw = "$method $path HTTP/1.1\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body"
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0
+    let tx = std.bytes.Bytes.with_capacity(512)
+    match http.next_request(rx.view_of(), mut scan, 65_536) {
+        .Whole { req } => {
+            let app_req = http.Request.from_wire(req, move rx)
+            let date: [u8; 0] = b""
+            let _ = http.response_service(http.Router.compile(routes().view_of())?, mut app_req, date, mut tx)
+        }
+        .More | .Refused { .. } => ()
+    }
+    std.bytes.to_str(tx.view_of()) ?? ""
+}
+
+test "the app takes changes only from its own page" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.MemFs, sql.sqlite.Memory, FakeFetch(move [])
+    } {
+        init_db()?
+        provide { Dashboard(4747, false) } {
+            let mine = "Host: 127.0.0.1:4747\r\nX-AI-Dashboard: 1\r\n"
+            let plan = r#"{"kind":"plan","provider":"OpenAI","name":"Plus","price":20,"cycle":"monthly"}"#
+            assert send("GET", "/api/state", "Host: evil.test\r\n", "")?.starts_with("HTTP/1.1 403")
+            assert send("POST", "/api/items", "Host: 127.0.0.1:4747\r\n", plan)?.starts_with("HTTP/1.1 403")
+            assert items()?.len() == 0
+            assert send("POST", "/api/items", mine, plan)?.starts_with("HTTP/1.1 201")
+            assert send("GET", "/api/state", mine, "")?.contains("\"name\":\"Plus\"")
+            assert send("PUT", "/api/items/1", mine, plan.replace("Plus", "Pro"))?.starts_with("HTTP/1.1 204")
+            assert items()?[0].name == "Pro"
+            assert send("POST", "/api/items", mine, plan.replace("Plus", "sk-proj-abcdefghijklmnopqrst"))?.starts_with("HTTP/1.1 400")
+            assert send("DELETE", "/api/items/1", mine, "")?.starts_with("HTTP/1.1 204")
+            assert send("DELETE", "/api/items/1", mine, "")?.starts_with("HTTP/1.1 404")
+
+            let charge = r#"{"day":"2025-08-01","provider":"Replicate","cost":2.5}"#
+            let _ = send("POST", "/api/spend", mine, charge)?
+            let _ = send("POST", "/api/spend", mine, charge)?
+            assert close_to(usage()?[0].cost, 5.0)
+
+            assert send("POST", "/api/sync/openai", mine, "")?.contains("Set OPENAI_ADMIN_KEY first")
+            assert sync_runs()?[0].ok == false
+        }
+    }
+}

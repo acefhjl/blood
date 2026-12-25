@@ -1,0 +1,494 @@
+/// The dashboard page: one file with no outside scripts, fonts or images.
+namespace ai_dashboard
+
+pub const PAGE: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI dashboard</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f5f5f3; --card: #ffffff; --sunk: #f0f0ed; --line: #e2e2dd; --ink: #191919; --soft: #5f5f5b; --grid: #ebebe7;
+  --accent: #1b64be; --on-accent: #ffffff; --track: #cce3fd; --warn-bg: #fff4dc; --warn-ink: #7a4d00; --bad-ink: #b02425; --good-ink: #006c10;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #8b8b86;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111111; --card: #191919; --sunk: #232322; --line: #30302e; --ink: #efefef; --soft: #a5a5a0; --grid: #272725;
+    --accent: #6aabf1; --on-accent: #0b1a2b; --track: #0e3d7e; --warn-bg: #33270e; --warn-ink: #f5cf85; --bad-ink: #f28b8b; --good-ink: #5ecf6e;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #7d7d78;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 72px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 20px; }
+h1 { font-size: 20px; margin: 0; letter-spacing: -.01em; }
+h2 { font-size: 16px; margin: 0; }
+.grow { flex: 1; }
+.tag { font-size: 12px; padding: 2px 8px; border-radius: 6px; background: var(--sunk); color: var(--soft); white-space: nowrap; }
+.tag.warn { background: var(--warn-bg); color: var(--warn-ink); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { min-height: 38px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); cursor: pointer; }
+button:hover { background: var(--sunk); }
+button:disabled { opacity: .55; cursor: default; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.main:hover { filter: brightness(1.08); }
+button.plain { border-color: transparent; background: none; color: var(--accent); padding: 0 8px; }
+button.plain:hover { background: var(--sunk); }
+button.danger { color: var(--bad-ink); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a { color: var(--accent); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; margin-bottom: 16px; min-width: 0; }
+.head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+.two { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; }
+.soft { color: var(--soft); }
+.small { font-size: 13px; }
+.hero { font-size: 52px; line-height: 1.1; font-weight: 650; letter-spacing: -.03em; margin: 4px 0 6px; }
+.parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin: 0; }
+.parts div { display: flex; flex-direction: column; }
+.parts dt { font-size: 13px; color: var(--soft); }
+.parts dd { margin: 0; font-weight: 600; font-size: 17px; }
+.bar { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; margin: 8px 0 6px; }
+.bar i { display: block; height: 100%; border-radius: 4px; background: var(--s1); }
+.bar.bad i { background: #dc3c3d; }
+.bar.bad { background: color-mix(in srgb, #dc3c3d 25%, var(--card)); }
+ul.list { list-style: none; margin: 0; padding: 0; }
+ul.list > li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--grid); }
+ul.list > li:first-child { border-top: 0; padding-top: 0; }
+ul.list > li:last-child { padding-bottom: 0; }
+ul.list .body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.seg { display: inline-flex; background: var(--sunk); border-radius: 9px; padding: 3px; }
+.seg button { border: 0; min-height: 32px; padding: 0 12px; background: none; color: var(--soft); border-radius: 7px; }
+.seg button[aria-pressed=true] { background: var(--card); color: var(--ink); font-weight: 600; }
+.scroll { overflow-x: auto; margin: 0 -20px; padding: 0 20px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th { text-align: left; font-weight: 500; color: var(--soft); font-size: 13px; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 9px 12px 9px 0; border-bottom: 1px solid var(--grid); vertical-align: middle; }
+tr:last-child td { border-bottom: 0; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.name { min-width: 170px; max-width: 320px; overflow-wrap: anywhere; }
+td.act { text-align: right; padding-right: 0; }
+.items .num { padding-right: 28px; }
+td.off .title { color: var(--soft); }
+.title { font-weight: 600; }
+code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--sunk); padding: 1px 5px; border-radius: 5px; overflow-wrap: anywhere; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--soft); margin-top: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.plot { position: relative; }
+.plot svg { display: block; width: 100%; }
+.plot text { fill: var(--soft); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tip { position: absolute; pointer-events: none; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 13px; box-shadow: 0 6px 20px rgb(0 0 0 / .14); min-width: 170px; z-index: 2; }
+.tip div { display: flex; align-items: center; gap: 8px; }
+.tip b { margin-left: auto; padding-left: 14px; font-variant-numeric: tabular-nums; }
+.empty { padding: 26px 0; text-align: center; color: var(--soft); }
+.empty p { margin: 0 auto 12px; max-width: 46ch; }
+.search { flex: 1 1 170px; min-width: 0; }
+input, select, textarea { width: 100%; min-height: 40px; padding: 8px 11px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); }
+textarea { min-height: 70px; resize: vertical; }
+dialog { border: 1px solid var(--line); border-radius: 16px; background: var(--card); color: var(--ink); padding: 22px; width: min(540px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+form .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 16px 0; }
+form .wide { grid-column: 1 / -1; }
+label { display: block; font-size: 13px; color: var(--soft); }
+label > input, label > select, label > textarea { margin-top: 4px; color: var(--ink); font-size: 16px; }
+.err { color: var(--bad-ink); margin: 0 0 12px; }
+.foot { display: flex; gap: 8px; justify-content: flex-end; }
+#toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--ink); color: var(--page); padding: 10px 16px; border-radius: 10px; max-width: calc(100vw - 32px); }
+@media (max-width: 760px) {
+  .wrap { padding: 16px 12px 56px; }
+  .two { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .card { padding: 16px; }
+  .scroll { margin: 0 -16px; padding: 0 16px; }
+  .hero { font-size: 44px; }
+  button { min-height: 44px; }
+  .seg button { min-height: 38px; }
+  .opt { display: none; }
+  .items thead { display: none; }
+  .items tr { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; padding: 10px 0; border-bottom: 1px solid var(--grid); }
+  .items tr:last-child { border-bottom: 0; }
+  .items td { padding: 0; border: 0; order: 2; }
+  .items td:empty { display: none; }
+  .items td.name { order: 0; flex: 1 1 calc(100% - 80px); max-width: calc(100% - 80px); min-width: 0; }
+  .items td.act { order: 1; margin-left: auto; }
+}
+@media (prefers-reduced-motion: no-preference) { button { transition: background .12s; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>AI dashboard</h1>
+    <span class="tag warn" id="demo" hidden>Demo with made-up data</span>
+    <span class="grow"></span>
+    <span class="small soft" id="synced" role="status"></span>
+    <button id="sync">Sync now</button>
+    <button id="add" class="main">Add</button>
+  </header>
+  <main id="main"><p class="empty">Loading…</p></main>
+</div>
+<dialog id="dlg"></dialog>
+<div id="toast" role="alert" hidden></div>
+<script>
+(() => {
+"use strict";
+const $ = id => document.getElementById(id);
+let S = null, busy = false;
+const view = { days: 30, measure: "cost", table: false, kind: "all", q: "" };
+
+/* Builds elements. Text always goes in as text, never as HTML. */
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false));
+  return e;
+}
+function g(tag, props, ...kids) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(props)) e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+}
+
+const usd = n => n.toLocaleString("en-US", { style: "currency", currency: "USD" });
+const big = n => new Intl.NumberFormat("en-US", { notation: n >= 10000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(n);
+const money = m => v => m.unit === "USD" ? usd(v) : big(v) + " " + m.unit;
+const utc = day => new Date(day + "T00:00:00Z");
+const iso = d => d.toISOString().slice(0, 10);
+const plus = (day, n) => { const d = utc(day); d.setUTCDate(d.getUTCDate() + n); return iso(d); };
+const gap = (a, b) => Math.round((utc(b) - utc(a)) / 864e5);
+const short = day => utc(day).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const count = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+const LABEL = { plan: "Plan", key: "API key", tool: "Tool", project: "Project" };
+const LIVE = i => i.status === "active" || i.status === "trial";
+
+/* The next time an entry bills, on or after today. Month lengths clamp: Jan 31 bills on Feb 28. */
+function nextBill(i) {
+  if (!i.renews_on || !LIVE(i)) return "";
+  if (i.renews_on >= S.today || i.cycle === "none" || i.cycle === "once") return i.renews_on >= S.today ? i.renews_on : "";
+  if (i.cycle === "weekly") return plus(i.renews_on, Math.ceil(gap(i.renews_on, S.today) / 7) * 7);
+  const s = utc(i.renews_on), step = i.cycle === "yearly" ? 12 : 1;
+  for (let n = step; ; n += step) {
+    const m = s.getUTCMonth() + n, last = new Date(Date.UTC(s.getUTCFullYear(), m + 1, 0)).getUTCDate();
+    const d = iso(new Date(Date.UTC(s.getUTCFullYear(), m, Math.min(s.getUTCDate(), last))));
+    if (d >= S.today) return d;
+  }
+}
+const perMonth = i => i.status !== "active" ? 0 : i.price * ({ monthly: 1, yearly: 1 / 12, weekly: 52 / 12 }[i.cycle] || 0);
+const CYCLE = { monthly: " a month", yearly: " a year", weekly: " a week", once: " once", none: "" };
+const inDays = n => n === 0 ? "today" : n === 1 ? "tomorrow" : "in " + n + " days";
+
+async function api(method, path, body) {
+  const res = await fetch(path, { method, headers: { "Content-Type": "application/json", "X-AI-Dashboard": "1" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) throw new Error((data && data.message) || "That didn't work.");
+  return data;
+}
+function say(text) { const t = $("toast"); t.textContent = text; t.hidden = false; clearTimeout(say.t); say.t = setTimeout(() => { t.hidden = true; }, 5000); }
+const offline = e => e instanceof TypeError ? "The dashboard isn't running. Start it again, then reload." : e.message;
+async function load() { S = await api("GET", "/api/state"); render(); }
+async function change(work) { try { await work(); await load(); return true; } catch (e) { say(offline(e)); return false; } }
+
+async function syncAll(list) {
+  if (busy) return;
+  if (!list.length) { say("Nothing to sync yet. Automatic tracking below shows how to connect a source."); return; }
+  busy = true; $("sync").disabled = true;
+  const failed = [];
+  for (const s of list) {
+    $("synced").textContent = "Syncing " + s.name + "…";
+    try { const r = await api("POST", "/api/sync/" + s.id); if (!r.ok) failed.push(s.name); }
+    catch (e) { failed.push(s.name); }
+  }
+  busy = false; $("sync").disabled = S.demo;
+  await change(async () => {});
+  if (failed.length) say("Couldn't sync " + failed.join(", ") + ". See Automatic tracking.");
+}
+
+/* Things worth acting on, most urgent first. */
+function attention() {
+  const out = [];
+  for (const s of S.sources) if (s.last && !s.last.ok) out.push([0, "Sync failed", s.name + ": " + s.last.message]);
+  for (const m of S.meters) if (m.cap > 0 && m.remaining / m.cap < .2) out.push([1, "Running low", m.label + ": " + money(m)(m.remaining) + " left of " + money(m)(m.cap)]);
+  for (const i of S.items) {
+    const d = nextBill(i); if (!d) continue;
+    const n = gap(S.today, d); if (n > 7) continue;
+    const price = i.price ? " for " + usd(i.price) : "";
+    out.push([2 + n / 10, i.status === "trial" ? "Trial ending" : "Renews soon", i.provider + ", " + i.name + ": " + (i.status === "trial" ? "ends " : "renews ") + inDays(n) + price, () => edit(i)]);
+  }
+  for (const k of S.env_keys) if (!S.items.some(i => i.key_env === k.env)) out.push([4, "Untracked key", k.provider + " key in " + k.env + (k.hint ? ", ending " + k.hint : ""), () => edit({ kind: "key", provider: k.provider, name: k.env, key_hint: k.hint, key_env: k.env }), "Track"]);
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
+function summary() {
+  const month = S.today.slice(0, 7);
+  const plans = S.items.reduce((n, i) => n + perMonth(i), 0);
+  const api = S.usage.reduce((n, u) => n + (u.day.startsWith(month) ? u.cost : 0), 0);
+  const total = plans + api, used = S.budget ? total / S.budget : 0;
+  const active = S.items.filter(i => i.kind === "plan" && LIVE(i)).length, keys = S.items.filter(i => i.kind === "key" && LIVE(i)).length;
+  return h("section", { class: "card" },
+    h("div", { class: "soft" }, utc(S.today).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" })),
+    h("div", { class: "hero" }, usd(total)),
+    S.budget ? [h("div", { class: "bar" + (used > 1 ? " bad" : ""), role: "img", "aria-label": Math.round(used * 100) + "% of budget" }, h("i", { style: "width:" + Math.min(100, used * 100) + "%" })),
+      h("div", { class: "small soft" }, used > 1 ? usd(total - S.budget) + " over your " + usd(S.budget) + " budget" : usd(S.budget - total) + " left of your " + usd(S.budget) + " budget",
+        h("button", { class: "plain", onclick: budget }, "Change"))]
+      : h("div", { class: "small soft" }, "No monthly budget set", h("button", { class: "plain", onclick: budget }, "Set one")),
+    h("dl", { class: "parts", style: "margin-top:12px" },
+      h("div", {}, h("dt", {}, "Plans, per month"), h("dd", {}, usd(plans))),
+      h("div", {}, h("dt", {}, "Usage so far"), h("dd", {}, usd(api))),
+      h("div", {}, h("dt", {}, "Active plans"), h("dd", {}, active)),
+      h("div", {}, h("dt", {}, "Live keys"), h("dd", {}, keys))));
+}
+
+function attentionCard() {
+  const all = attention();
+  return h("section", { class: "card" }, h("div", { class: "head" }, h("h2", {}, "Needs attention")),
+    all.length ? h("ul", { class: "list" }, all.slice(0, 6).map(([, label, text, act, verb]) => h("li", {},
+      h("div", { class: "body" }, h("div", { class: "title" }, label), h("div", { class: "small soft" }, text)),
+      act && h("button", { class: "plain", onclick: act, "aria-label": (verb || "Open") + ": " + text }, verb || "Open"))),
+      all.length > 6 && h("li", { class: "small soft" }, count(all.length - 6, "more item") ))
+    : h("p", { class: "soft", style: "margin:0" }, "All clear. Renewals within a week, low balances, failed syncs and untracked keys show up here."));
+}
+
+/* A provider keeps its color whatever the range or measure shows. */
+function colors() {
+  const names = [...new Set(S.usage.map(u => u.provider))].sort();
+  return name => { const i = names.indexOf(name); return i < 7 ? ["var(--s" + (i + 1) + ")", name] : ["var(--s8)", "Other"]; };
+}
+
+function chartCard() {
+  const cost = view.measure === "cost", color = colors(), fmt = cost ? usd : big;
+  const value = u => cost ? u.cost : u.input_tokens + u.cached_tokens + u.output_tokens;
+  const from = plus(S.today, 1 - view.days);
+  const days = Array.from({ length: view.days }, (_, i) => ({ day: plus(from, i), sum: 0, by: {} }));
+  const swatch = {};
+  for (const u of S.usage) {
+    const d = days[gap(from, u.day)], v = value(u); if (!d || !v) continue;
+    const [c, name] = color(u.provider); swatch[name] = c;
+    d.by[name] = (d.by[name] || 0) + v; d.sum += v;
+  }
+  const names = Object.keys(swatch).sort((a, b) => (a === "Other") - (b === "Other") || a.localeCompare(b));
+  const total = days.reduce((n, d) => n + d.sum, 0);
+  const seg = (label, key, opts) => h("div", { class: "seg", role: "group", "aria-label": label }, opts.map(([v, t]) =>
+    h("button", { "aria-pressed": String(view[key] === v), onclick: () => { view[key] = v; render(); } }, t)));
+  const body = !names.length
+    ? h("div", { class: "empty" }, h("p", {}, cost ? "No spending in this range. Connect a source below, or add a charge yourself." : "No tokens in this range. Claude Code and Codex are read from this computer when you sync."))
+    : view.table
+      ? h("div", { class: "scroll", style: "max-height:300px;overflow-y:auto" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), names.map(n => h("th", { class: "num" }, n)), h("th", { class: "num" }, "Total"))),
+        h("tbody", {}, days.filter(d => d.sum).reverse().map(d => h("tr", {}, h("td", {}, short(d.day)), names.map(n => h("td", { class: "num" }, d.by[n] ? fmt(d.by[n]) : "")), h("td", { class: "num" }, fmt(d.sum)))))))
+      : [plot(days, names, swatch, fmt), h("div", { class: "legend" }, names.map(n => h("span", {}, h("i", { class: "sw", style: "background:" + swatch[n] }), n)))];
+  return h("section", { class: "card" },
+    h("div", { class: "head" }, h("h2", {}, cost ? "Usage cost" : "Tokens"), h("span", { class: "soft" }, fmt(total) + " in " + view.days + " days"), h("span", { class: "grow" }),
+      seg("Measure", "measure", [["cost", "Cost"], ["tokens", "Tokens"]]), seg("Range", "days", [[7, "7d"], [30, "30d"], [90, "90d"]]),
+      h("button", { class: "plain", onclick: () => { view.table = !view.table; render(); } }, view.table ? "Chart" : "Table")),
+    body,
+    h("div", { style: "margin-top:10px" }, h("button", { class: "plain", style: "margin-left:-8px", onclick: spend }, "Add a charge by hand")));
+}
+
+function niceTop(max) {
+  const p = 10 ** Math.floor(Math.log10(max / 3)), step = [1, 2, 5, 10].map(k => k * p).find(s => s * 4 >= max) || p * 10;
+  return [step, Math.ceil(max / step) * step];
+}
+function plot(days, names, swatch, fmt) {
+  const box = h("div", { class: "plot" }), H = 230, L = 52, B = 24, T = 10;
+  const tip = h("div", { class: "tip", hidden: true });
+  function draw() {
+    const W = box.clientWidth; if (!W) return;
+    const [step, top] = niceTop(Math.max(...days.map(d => d.sum)));
+    const y = v => T + (H - T - B) * (1 - v / top), slot = (W - L) / days.length, bw = Math.max(2, Math.min(24, slot * .72));
+    const svg = g("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": "Daily totals by provider. The Table button lists every value." });
+    for (let v = 0; v <= top + step / 2; v += step) {
+      const t = g("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" });
+      t.textContent = view.measure === "cost" ? "$" + (step < 1 ? v.toFixed(2) : big(v)) : big(v);
+      svg.append(g("line", { x1: L, x2: W, y1: y(v), y2: y(v), stroke: v ? "var(--grid)" : "var(--line)" }), t);
+    }
+    const every = Math.ceil(days.length / Math.max(2, Math.floor((W - L) / 80)));
+    days.forEach((d, i) => {
+      const x = L + slot * i + (slot - bw) / 2; let base = 0;
+      const parts = names.filter(n => d.by[n]);
+      parts.forEach((n, k) => {
+        const lo = y(base), hi = y(base + d.by[n]); base += d.by[n];
+        const last = k === parts.length - 1, gapPx = k ? 2 : 0, height = lo - hi - gapPx;
+        if (height <= .5) return;
+        const r = last ? Math.min(4, bw / 2, height) : 0;
+        svg.append(g("path", { fill: swatch[n], d: `M${x},${hi + height}V${hi + r}Q${x},${hi} ${x + r},${hi}H${x + bw - r}Q${x + bw},${hi} ${x + bw},${hi + r}V${hi + height}Z` }));
+      });
+      if ((days.length - 1 - i) % every === 0) {
+        const t = g("text", { x: L + slot * (i + .5), y: H - 6, "text-anchor": i === days.length - 1 ? "end" : "middle" });
+        if (i === days.length - 1) t.setAttribute("x", W);
+        t.textContent = short(d.day); svg.append(t);
+      }
+    });
+    const mark = g("rect", { y: T, width: slot, height: H - T - B, fill: "var(--ink)", opacity: 0 });
+    svg.prepend(mark);
+    const show = ev => {
+      const r = svg.getBoundingClientRect(), i = Math.floor((ev.clientX - r.left - L) / slot), d = days[i];
+      if (!d) return hide();
+      mark.setAttribute("x", L + slot * i); mark.setAttribute("opacity", .06);
+      tip.replaceChildren(h("div", { class: "title" }, short(d.day), h("b", {}, fmt(d.sum))),
+        ...names.filter(n => d.by[n]).reverse().map(n => h("div", {}, h("i", { class: "sw", style: "background:" + swatch[n] }), n, h("b", {}, fmt(d.by[n])))));
+      tip.hidden = false;
+      const x = L + slot * (i + .5), w = tip.offsetWidth;
+      tip.style.left = Math.max(0, Math.min(W - w, x + (x + w + 16 > W ? -w - 12 : 12))) + "px"; tip.style.top = "8px";
+    };
+    const hide = () => { tip.hidden = true; mark.setAttribute("opacity", 0); };
+    svg.addEventListener("pointermove", show); svg.addEventListener("pointerdown", show); svg.addEventListener("pointerleave", hide);
+    box.replaceChildren(svg, tip);
+  }
+  new ResizeObserver(draw).observe(box);
+  return box;
+}
+
+function modelsCard() {
+  const from = plus(S.today, 1 - view.days), by = new Map();
+  for (const u of S.usage) {
+    if (u.day < from) continue;
+    const key = u.provider + "\n" + u.model + "\n" + u.source, m = by.get(key) || { ...u, requests: 0, tokens: 0, cost: 0 };
+    m.requests += u.requests; m.cost += u.cost; m.tokens += u.input_tokens + u.cached_tokens + u.output_tokens; m.last = u.day; by.set(key, m);
+  }
+  const rows = [...by.values()].sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
+  if (!rows.length) return null;
+  const all = view.models, shown = all ? rows : rows.slice(0, 8);
+  return h("section", { class: "card" }, h("div", { class: "head" }, h("h2", {}, "By model"), h("span", { class: "soft" }, "last " + view.days + " days")),
+    h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Model"), h("th", { class: "num opt" }, "Requests"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num" }, "Cost"), h("th", {}))),
+      h("tbody", {}, shown.map(m => h("tr", {}, h("td", { class: "name" }, h("div", { class: "title" }, m.model || "Not named"), h("div", { class: "small soft" }, m.provider + (m.source === "you" ? ", added by you" : ""))),
+        h("td", { class: "num opt" }, m.requests ? big(m.requests) : ""), h("td", { class: "num" }, m.tokens ? big(m.tokens) : ""),
+        h("td", { class: "num" }, m.cost ? usd(m.cost) : S.sources.some(s => s.local && s.id === m.source) ? h("span", { class: "soft" }, "Not priced") : ""),
+        h("td", { class: "act" }, m.source === "you" && h("button", { class: "plain danger", "aria-label": "Remove charges for " + m.provider, onclick: () => {
+          if (removeTwice(m)) change(async () => { for (const u of S.usage) if (u.source === "you" && u.provider === m.provider && u.model === m.model && u.day >= from) await api("POST", "/api/spend/remove", { day: u.day, provider: u.provider, model: u.model }); }); } }, "Remove"))))))),
+    rows.length > 8 && h("button", { class: "plain", onclick: () => { view.models = !all; render(); } }, all ? "Show fewer" : "Show all " + rows.length));
+}
+/* The first press asks, the second one within five seconds removes. */
+function removeTwice(m) {
+  const key = m.provider + m.model;
+  if (removeTwice.key === key && Date.now() - removeTwice.at < 5000) { removeTwice.key = ""; return true; }
+  removeTwice.key = key; removeTwice.at = Date.now(); say("Press Remove again to delete these charges."); return false;
+}
+
+function metersCard() {
+  if (!S.meters.length) return null;
+  return h("section", { class: "card" }, h("div", { class: "head" }, h("h2", {}, "Balances and quotas")),
+    h("ul", { class: "list" }, S.meters.map(m => { const f = money(m), left = m.cap ? m.remaining / m.cap : null;
+      return h("li", {}, h("div", { class: "body" }, h("div", { class: "head", style: "margin:0" }, h("span", { class: "title" }, m.label), h("span", { class: "grow" }), h("span", {}, f(m.remaining) + " left")),
+        left !== null && h("div", { class: "bar" + (left < .2 ? " bad" : ""), role: "img", "aria-label": Math.round((1 - left) * 100) + "% used" }, h("i", { style: "width:" + Math.max(0, Math.min(100, (1 - left) * 100)) + "%" })),
+        (m.cap || m.resets_on) && h("div", { class: "small soft" }, [m.cap && f(m.used) + " used of " + f(m.cap), m.resets_on && "resets " + short(m.resets_on)].filter(Boolean).join(", ")))); })));
+}
+
+function itemsCard() {
+  const kinds = [["all", "All"], ["plan", "Plans"], ["key", "Keys"], ["tool", "Tools"], ["project", "Projects"]];
+  const tbody = h("tbody", {}), none = h("p", { class: "empty", hidden: true }, "Nothing matches.");
+  const fill = () => {
+    const q = view.q.toLowerCase();
+    const rows = S.items.filter(i => (view.kind === "all" || i.kind === view.kind) && [i.name, i.provider, i.account, i.notes, i.key_env, i.key_hint].join(" ").toLowerCase().includes(q)).sort((a, b) => LIVE(b) - LIVE(a));
+    none.hidden = rows.length > 0;
+    tbody.replaceChildren(...rows.map(i => { const next = nextBill(i);
+      return h("tr", {}, h("td", { class: "name" + (LIVE(i) ? "" : " off") }, h("div", { class: "title" }, i.url ? h("a", { href: i.url, target: "_blank", rel: "noreferrer" }, i.name) : i.name), h("div", { class: "small soft" }, [i.provider, i.account].filter(Boolean).join(", "))),
+        h("td", {}, h("span", { class: "tag" + (i.status === "trial" ? " warn" : "") }, LABEL[i.kind] + (i.status === "active" ? "" : ", " + (i.kind === "key" && i.status === "cancelled" ? "off" : i.status)))),
+        h("td", { class: "num" }, i.price ? usd(i.price) + CYCLE[i.cycle] : ""),
+        h("td", {}, next ? (i.status === "trial" ? "Ends " : i.cycle === "none" || i.cycle === "once" ? "" : "Renews ") + short(next) : i.last_used ? "Used " + short(i.last_used) : ""),
+        h("td", { class: "opt" }, i.key_hint && h("code", {}, i.source === "you" ? "…" + i.key_hint : i.key_hint), i.key_env && [" ", h("code", {}, i.key_env)], !i.key_hint && !i.key_env && h("span", { class: "small soft" }, i.notes)),
+        h("td", { class: "act" }, h("button", { class: "plain", "aria-label": "Edit " + i.name, onclick: () => edit(i) }, "Edit"))); }));
+  };
+  fill();
+  return h("section", { class: "card" }, h("div", { class: "head" }, h("h2", {}, "Everything"), h("span", { class: "soft" }, S.items.length || ""), h("span", { class: "grow" }), h("button", { class: "plain", onclick: save }, "Download a copy")),
+    S.items.length ? [h("div", { class: "head" }, h("div", { class: "seg", role: "group", "aria-label": "Show", style: "max-width:100%;overflow-x:auto" }, kinds.map(([k, t]) => h("button", { "aria-pressed": String(view.kind === k), onclick: () => { view.kind = k; render(); } }, t))),
+      h("input", { class: "search", type: "search", placeholder: "Search names, accounts, notes", "aria-label": "Search", value: view.q, oninput: e => { view.q = e.target.value; fill(); } })),
+      h("div", { class: "scroll" }, h("table", { class: "items" }, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Type"), h("th", { class: "num" }, "Price"), h("th", {}, "Next or last"), h("th", { class: "opt" }, "Details"), h("th", {}))), tbody)), none]
+    : h("div", { class: "empty" }, h("p", {}, "Add each AI plan you pay for, each API key you've made, and the tools and projects you use them in."), h("button", { class: "main", onclick: () => edit({ kind: "plan", cycle: "monthly" }) }, "Add your first plan")));
+}
+
+function sourcesCard() {
+  return h("section", { class: "card" }, h("div", { class: "head" }, h("h2", {}, "Automatic tracking")),
+    h("ul", { class: "list" }, S.sources.map(s => h("li", {},
+      h("div", { class: "body" }, h("div", { class: "title" }, s.name), h("div", { class: "small soft" }, s.gives),
+        s.last && !s.last.ok ? h("div", { class: "small", style: "color:var(--bad-ink)" }, "Failed: " + s.last.message)
+        : !s.ready && (s.local ? h("div", { class: "small soft" }, "No logs found on this computer.")
+          : h("div", { class: "small soft" }, "To connect, set ", h("code", {}, s.env), " and restart. ", h("a", { href: s.setup_url, target: "_blank", rel: "noreferrer" }, "Get a key")))),
+      s.ready && h("span", { class: "tag" }, s.last && s.last.ok ? "Synced " + ago(s.last.at) : s.last ? "Failed" : "Ready"),
+      s.ready && !S.demo && h("button", { class: "plain", "aria-label": "Sync " + s.name, onclick: () => syncAll([s]) }, "Sync")))),
+    h("p", { class: "small soft", style: "margin:14px 0 0" }, "Keys are read from the environment when a sync runs and are never saved. Days are counted in UTC, as the providers do."));
+}
+function ago(at) { const m = Math.max(0, Math.round((Date.now() - new Date(at)) / 6e4)); return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.floor(m / 60) + " h ago" : count(Math.floor(m / 1440), "day") + " ago"; }
+
+function render() {
+  $("demo").hidden = !S.demo; $("sync").disabled = busy || S.demo;
+  const last = S.sources.map(s => s.last && s.last.at).filter(Boolean).sort().pop();
+  if (!busy) $("synced").textContent = last ? "Synced " + ago(last) : "";
+  const y = scrollY, m = metersCard(), models = modelsCard();
+  $("main").replaceChildren(h("div", { class: "two" }, summary(), attentionCard()), chartCard(), ...(m && models ? [h("div", { class: "two" }, models, m)] : [m, models].filter(Boolean)), itemsCard(), sourcesCard());
+  scrollTo(0, y);
+}
+
+function save() {
+  const a = h("a", { href: URL.createObjectURL(new Blob([JSON.stringify({ items: S.items, usage: S.usage, meters: S.meters, budget: S.budget }, null, 2)], { type: "application/json" })), download: "ai-dashboard-" + S.today + ".json" });
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/* One dialog for every form. `send` throws to keep it open with the reason. */
+function ask(title, fields, action, send, extra) {
+  const err = h("p", { class: "err", role: "alert", hidden: true });
+  const ok = h("button", { class: "main", type: "submit" }, action);
+  const form = h("form", { novalidate: true }, h("h2", {}, title), h("div", { class: "grid" }, fields), err,
+    h("div", { class: "foot" }, extra, h("span", { class: "grow" }), h("button", { type: "button", onclick: () => $("dlg").close() }, "Cancel"), ok));
+  form.addEventListener("submit", async ev => {
+    ev.preventDefault(); ok.disabled = true; err.hidden = true;
+    try { await send(Object.fromEntries(new FormData(form))); $("dlg").close(); await change(async () => {}); }
+    catch (e) { err.textContent = offline(e); err.hidden = false; }
+    ok.disabled = false;
+  });
+  $("dlg").replaceChildren(form); $("dlg").showModal(); return form;
+}
+const field = (label, name, value, props) => h("label", { class: (props || {}).wide ? "wide" : "" }, label, h("input", { name, value: value ?? "", autocomplete: "off", ...props, wide: undefined }));
+const pick = (label, name, value, opts) => h("label", {}, label, h("select", { name }, opts.map(([v, t]) => h("option", { value: v, selected: v === value }, t))));
+const num = v => v === "" ? 0 : Number(v);
+
+function edit(i) {
+  const isNew = !i.id, synced = i.source && i.source !== "you";
+  const known = ["Anthropic", "OpenAI", "Google", "Microsoft", "GitHub", "Cursor", "Perplexity", "xAI", "Mistral", "DeepSeek", "OpenRouter", "Groq", "Hugging Face", "Replicate", "ElevenLabs", "Midjourney", "Runway", "Suno", "Stability AI", "Together AI", "Ollama", "LM Studio"];
+  const money = h("div", { class: "wide grid", style: "margin:0" });
+  const key = h("div", { class: "wide grid", style: "margin:0" });
+  money.append(field("Price in US dollars", "price", i.price || "", { inputmode: "decimal", placeholder: "0" }),
+    pick("Billed", "cycle", i.cycle || "none", [["none", "Not billed"], ["monthly", "Monthly"], ["yearly", "Yearly"], ["weekly", "Weekly"], ["once", "Once"]]),
+    field("Next renewal or trial end", "renews_on", i.renews_on, { type: "date" }));
+  key.append(field("Last 4 characters of the key", "key_hint", i.key_hint, { maxlength: synced ? null : 4, readonly: synced }), field("Variable it's stored in", "key_env", i.key_env, { placeholder: "OPENAI_API_KEY" }));
+  const kind = pick("Type", "kind", i.kind, Object.entries(LABEL));
+  const show = k => { money.hidden = k === "project" || k === "key"; key.hidden = k !== "key"; };
+  kind.querySelector("select").addEventListener("change", e => show(e.target.value)); show(i.kind);
+  let sure = false;
+  const del = !isNew && !synced && h("button", { type: "button", class: "danger", onclick: async () => {
+    if (!sure) { sure = true; del.textContent = "Really delete?"; return; }
+    if (await change(() => api("DELETE", "/api/items/" + i.id))) $("dlg").close(); } }, "Delete");
+  ask(isNew ? "Add to your dashboard" : "Edit " + i.name, [kind,
+    pick("Status", "status", i.status || "active", [["active", "Active"], ["trial", "Trial"], ["paused", "Paused"], ["cancelled", "Cancelled"]]),
+    field("Company", "provider", i.provider, { list: "known" }), h("datalist", { id: "known" }, known.map(k => h("option", { value: k }))),
+    field("Name", "name", i.name, { placeholder: "Pro plan" }), money, key,
+    field("Account or email", "account", i.account), field("Link", "url", i.url, { type: "url", placeholder: "https://" }),
+    h("label", { class: "wide" }, "Notes", h("textarea", { name: "notes" }, i.notes || "")),
+    synced && h("p", { class: "wide small soft", style: "margin:0" }, "This key came from a sync. Its name, status and hint are refreshed each time.")],
+    isNew ? "Add" : "Save", f => api(isNew ? "POST" : "PUT", "/api/items" + (isNew ? "" : "/" + i.id), { ...f, price: num(f.price) }), del);
+}
+function budget() { ask("Monthly budget", [field("US dollars a month, for plans and usage together", "budget", S.budget || "", { inputmode: "decimal", wide: true, placeholder: "0 for no budget" })], "Save", f => api("POST", "/api/budget", { budget: num(f.budget) })); }
+function spend() { ask("Add a charge", [field("Date", "day", S.today, { type: "date", max: S.today }), field("Amount in US dollars", "cost", "", { inputmode: "decimal" }), field("Company", "provider", ""), field("Model or what it was for", "model", "")], "Add", f => api("POST", "/api/spend", { ...f, cost: num(f.cost) })); }
+
+$("add").addEventListener("click", () => edit({ kind: "plan", cycle: "monthly" }));
+$("sync").addEventListener("click", () => S && syncAll(S.sources.filter(s => s.ready)));
+load().then(() => {
+  const old = s => s.ready && (!s.last || Date.now() - new Date(s.last.at) > 36e5);
+  if (!S.demo && S.sources.some(old)) syncAll(S.sources.filter(old));
+}).catch(e => { $("main").replaceChildren(h("p", { class: "empty" }, offline(e))); });
+})();
+</script>
+</body>
+</html>
+"###

@@ -1,0 +1,66 @@
+/// Made-up data for `--demo`, dated around today so every chart has something to draw.
+namespace ai_dashboard
+
+priv fn day_text(ago: i64) -> str needs { std.sys.Clock } { std.time.format_date(day_ago(ago)) }
+
+priv fn demo_run(id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    put_sync_run(SyncRun { source: id.clone(), at: now_text(), ok: true, message: "" })?
+}
+
+pub fn fill_demo() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let plans: Vec<(str, str, f64, str, i64, str)> = [
+        ("Anthropic", "Claude plan", 100.0, "monthly", -6, "active"),
+        ("OpenAI", "ChatGPT plan", 20.0, "monthly", -2, "active"),
+        ("Cursor", "Editor plan", 192.0, "yearly", -74, "active"),
+        ("Midjourney", "Images plan", 10.0, "monthly", -19, "active"),
+        ("Google", "AI plan trial", 0.0, "monthly", -4, "trial"),
+        ("Perplexity", "Search plan", 20.0, "monthly", 40, "cancelled"),
+    ]
+    for p in plans {
+        let _ = add_item(Draft {
+            kind: "plan", provider: p.0.clone(), name: p.1.clone(), account: "me@example.com",
+            status: p.5.clone(), price: p.2, cycle: p.3.clone(), renews_on: day_text(p.4),
+        })?
+    }
+    let _ = add_item(Draft { kind: "key", provider: "Google", name: "Photo sorter", key_hint: "9xQe", key_env: "GEMINI_API_KEY" })?
+    let _ = add_item(Draft { kind: "tool", provider: "GitHub", name: "Copilot in VS Code", notes: "Free tier" })?
+    let _ = add_item(Draft { kind: "project", provider: "Anthropic", name: "Discord bot", notes: "Uses the bot key" })?
+    put_keys("anthropic", "Anthropic", [
+        FoundKey { ext_id: "a", name: "Discord bot", account: "", status: "active", hint: "sk-ant-api03-Abc...x4Tw", last_used: "" },
+        FoundKey { ext_id: "b", name: "Old laptop", account: "", status: "cancelled", hint: "sk-ant-api03-Qrs...m0Pd", last_used: "" },
+    ])?
+    put_keys("openrouter", "OpenRouter", [
+        FoundKey { ext_id: "c", name: "Experiments", account: "", status: "active", hint: "sk-or-v1-0e6...1c96", last_used: day_text(1) },
+    ])?
+    let models: Vec<(str, str, str, i64, f64)> = [
+        ("anthropic", "Anthropic", "claude-opus-5-6", 61_000, 1.9), ("anthropic", "Anthropic", "claude-haiku-5-5", 140_000, 0.3),
+        ("openai", "OpenAI", "gpt-6.3-astra", 48_000, 0.9), ("openrouter", "OpenRouter", "deepseek/deepseek-chat", 210_000, 0.15),
+        ("claude-code", "Claude Code", "claude-opus-5-6", 420_000, 0.0), ("codex", "Codex", "gpt-6.3-astra", 120_000, 0.0),
+    ]
+    for m in models {
+        let tally = Tally.new(m.0, m.1)
+        for ago in 0..60i64 {
+            // A fixed wobble, quieter every seventh day.
+            let step = (ago * 7 + m.3 / 1000) % 11
+            let scale: i64 = if ago % 7 == 3 { 1 } else { step + 2 }
+            tally.add(day_text(ago), m.2, Counts {
+                requests: scale * 4, input_tokens: m.3 * scale / 6, cached_tokens: m.3 * scale / 3,
+                output_tokens: m.3 * scale / 40, cost: m.4 * scale.to_f64() / 6.0,
+            })
+        }
+        replace_usage(m.0, "2000-01-01", tally.into_rows())?
+        demo_run(m.0)?
+    }
+    let now = now_text()
+    replace_meters("openrouter", [Meter {
+        source: "openrouter", label: "OpenRouter credits", unit: "USD", used: .Some(41.2), cap: .Some(50.0),
+        remaining: .Some(8.8), resets_on: "", updated_at: now.clone(),
+    }])?
+    replace_meters("elevenlabs", [Meter {
+        source: "elevenlabs", label: "ElevenLabs starter plan", unit: "characters", used: .Some(12_400.0), cap: .Some(30_000.0),
+        remaining: .Some(17_600.0), resets_on: day_text(-11), updated_at: now,
+    }])?
+    demo_run("elevenlabs")?
+    add_charge(Usage { day: day_text(3), provider: "Replicate", model: "Video tests", source: BY_HAND.clone(), cost: 6.4 })?
+    set_budget(250.0)?
+}

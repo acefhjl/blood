@@ -1,0 +1,46 @@
+/// Adds up usage by day and model as reports and logs are read.
+namespace ai_dashboard
+
+pub struct Tally {
+    priv provider: str,
+    priv source: str,
+    priv at: Map<str, u64>,
+    priv rows: Vec<Usage>,
+}
+
+pub fn Tally.new(source: str, provider: str) -> Tally {
+    Tally { provider: provider.clone(), source: source.clone(), at: Map.new(), rows: [] }
+}
+
+/// Counts from one report line or log message.
+@derive(Copy)
+pub struct Counts {
+    pub requests: i64 = 0,
+    pub input_tokens: i64 = 0,
+    pub cached_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cost: f64 = 0.0,
+}
+
+pub fn Tally.add(mut t: Tally, day: str, model: str, c: Counts) {
+    let key = "$day $model"
+    let i: u64 = match t.at.lookup(key) {
+        .Some(found) => found
+        .None => {
+            let next = t.rows.len()
+            t.at.insert(move key, next)
+            t.rows.push(Usage { day: day.clone(), provider: t.provider.clone(), model: model.clone(), source: t.source.clone() })
+            next
+        }
+    }
+    t.rows[i].requests += c.requests
+    t.rows[i].input_tokens += c.input_tokens
+    t.rows[i].cached_tokens += c.cached_tokens
+    t.rows[i].output_tokens += c.output_tokens
+    t.rows[i].cost += c.cost
+}
+
+pub fn Tally.into_rows(move t: Tally) -> Vec<Usage> {
+    let Tally { rows, .. } = move t
+    rows
+}

@@ -1,0 +1,85 @@
+/// Read-only HTTPS requests to AI providers. Blood's own TLS is unaudited, so real keys go through
+/// the system's `curl` instead.
+namespace ai_dashboard
+
+/// Why a provider gave no usable answer, in words for the person.
+@derive(Eq, Show)
+pub struct FetchError { pub message: str }
+
+/// One GET request. `headers` holds the key, so never log it.
+pub struct Ask {
+    pub url: str,
+    pub headers: Vec<str>,
+}
+
+pub service Fetch {
+    /// The body of a successful answer.
+    fn get(ask: Ask) -> str fails { FetchError }
+}
+
+/// `text` inside a double-quoted value of a curl config file.
+priv fn quoted(text: str) -> str fails { FetchError } {
+    let out: str = "\""
+    for c in text.chars() {
+        if c < 32 || c == 127 { fail FetchError { message: "The key has a line break or control character in it." } }
+        if c == '"' || c == '\\' { out.push("\\") }
+        out.push(std.text.from_scalar(c))
+    }
+    out.push("\"")
+    out
+}
+
+/// The curl config for `ask`. It goes in on stdin, because other programs can read a command line.
+pub fn curl_config(ask: Ask) -> str fails { FetchError } {
+    let out: str = "url = ${quoted(ask.url)?}\n"
+    for h in ask.headers { out.push("header = ${quoted(h)?}\n") }
+    out
+}
+
+/// What to tell the person about an HTTP status that isn't a success.
+pub fn status_message(status: str) -> str {
+    match status {
+        "401" => "The provider refused the key. Check that it is right and still active.",
+        "403" => "This key isn't allowed to read usage. It probably needs an admin or management key.",
+        "404" => "The provider has no such report for this account.",
+        "429" => "The provider is rate limiting. Try again in a few minutes.",
+        _ => "The provider answered with HTTP $status.",
+    }
+}
+
+/// Splits curl's output into the body and the status that `--write-out` put on the last line.
+pub fn split_reply(out: str) -> str fails { FetchError } {
+    let at = out.len()
+    while at > 0 && out.byte(at - 1) != '\n' { at -= 1 }
+    if at == 0 { fail FetchError { message: "The provider's answer was cut off." } }
+    let status = out[at..out.len()]
+    if !status.starts_with("2") { fail FetchError { message: status_message(status) } }
+    out[0..at - 1].clone()
+}
+
+pub layer Fetch.Curl: Fetch needs { std.sys.Process } {
+    fn get(ask: Ask) -> str fails { FetchError } {
+        let config = curl_config(ask)?
+        let cmd = std.sys.command("curl")
+        // `-q` first: a ~/.curlrc must not redirect or log these requests.
+        cmd.args = [
+            "-q", "--silent", "--globoff", "--proto", "=https", "--max-time", "25",
+            "--max-filesize", "33554432", "--write-out", "\n%{http_code}", "--config", "-",
+        ]
+        let out = try {
+            let child = std.sys.spawn_stdin(cmd)?
+            let sent = try child.write_all(std.bytes.of_str(config))
+            child.close_stdin()
+            let done = child.close()?
+            sent?
+            done
+        } catch {
+            std.sys.IoError { .. } => fail FetchError { message: "Couldn't run curl. Is it installed?" },
+        }
+        match out.status {
+            .Code { code: 0 } => split_reply(out.stdout)?
+            .Code { code: 28 } => fail FetchError { message: "The provider took too long to answer." }
+            _ => fail FetchError { message: "Couldn't reach the provider. Check your connection." }
+        }
+    }
+}

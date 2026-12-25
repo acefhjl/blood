@@ -1,0 +1,274 @@
+/// Reads usage, costs, balances and key lists from each provider's own reporting API.
+///
+/// Only read-only endpoints are used. Days are UTC, as the providers count them.
+namespace ai_dashboard
+
+/// How far back a sync looks. OpenRouter keeps 30 days, and one Anthropic page holds at most 31.
+const WINDOW_DAYS: i64 = 30
+
+/// The most pages to follow in one report, so a provider that never says "done" can't trap a sync.
+const MAX_PAGES: u64 = 20
+
+/// What one provider reported.
+pub struct Report {
+    pub since: str,
+    pub usage: Vec<Usage> = [],
+    pub meters: Vec<Meter> = [],
+    pub keys: Option<Vec<FoundKey>> = .None,
+}
+
+/// The UTC day `days` before today.
+pub fn day_ago(days: i64) -> std.time.Date needs { std.sys.Clock } {
+    std.time.add_days(std.time.utc(std.sys.Clock.wall()).date, -days)
+}
+
+pub fn now_text() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+priv fn first_of(text: str, n: u64) -> str {
+    if text.len() <= n { text.clone() } else { text[0..text.floor_char_boundary(n)].clone() }
+}
+
+/// The UTC day a Unix time in seconds falls on.
+pub fn unix_day(seconds: i64) -> str {
+    // Past year 9999 the day has no four-digit form, and no provider means it.
+    if seconds <= 0 || seconds > 253_402_300_799 { return "" }
+    std.time.format_date(std.time.civil_from_days(seconds / 86_400))
+}
+
+/// Money and balances arrive as JSON numbers from some providers and decimal strings from others.
+priv fn amount(c: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    if c.kind()? is .Str { std.num.parse_f64(c.as_str()?) ?? 0.0 } else { c.as_f64()? }
+}
+
+priv fn text_at(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { c.opt_str(key)? ?? "" }
+
+/// The array at `key`, or an empty one when it is missing.
+priv fn array_at(c: std.json.Cursor, key: str) -> std.json.Cursor from { c } fails { std.json.Bad } {
+    c.opt_field(key)? ?? std.json.Cursor.new(b"[]")
+}
+
+/// Every page of a report or list. After each page, `cursor` names the field that holds the next
+/// position and `param` the query parameter that takes it.
+priv fn pages(base: str, headers: [str], cursor: str, param: str) -> Vec<str>
+    needs { Fetch }
+    fails { FetchError, std.json.Bad }
+{
+    let out: Vec<str> = []
+    let next: str = ""
+    for _ in 0..MAX_PAGES {
+        let url = base.clone()
+        if !next.is_empty() {
+            url.push("&$param=")
+            std.url.encode_component(mut url, next)
+        }
+        let body = Fetch.get(Ask { url, headers: headers.to_vec() })?
+        let doc = std.json.Cursor.new(std.bytes.of_str(body))
+        next = text_at(doc, cursor)?
+        let done = next.is_empty() || !doc.bool_or("has_more", false)?
+        out.push(move body)
+        if done { return out }
+    }
+    fail FetchError { message: "The report was too long to read in full." }
+}
+
+/// Claude Console: tokens per model, dollars per model, and every API key.
+pub fn read_anthropic(key: str) -> Report needs { Fetch, std.sys.Clock } fails { FetchError, std.json.Bad } {
+    let headers = ["x-api-key: $key", "anthropic-version: 2026-10-21", "user-agent: ai-dashboard/1"]
+    let since = std.time.format_date(day_ago(WINDOW_DAYS))
+    let root = "https://api.anthropic.com/v1/organizations"
+    let span = "starting_at=${since}T00:00:00Z&limit=31"
+    let tally = Tally.new("anthropic", "Anthropic")
+    for body in pages("$root/usage_report/messages?$span&bucket_width=1d&group_by[]=model", headers, "next_page", "page")? {
+        let buckets = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+        while buckets.next_elem()? is .Some(bucket) {
+            let day = first_of(bucket.field("starting_at")?.as_str()?, 10)
+            let rows = array_at(bucket, "results")?
+            while rows.next_elem()? is .Some(r) {
+                let written: i64 = if r.opt_field("cache_creation")? is .Some(w) {
+                    w.i64_or("ephemeral_1h_input_tokens", 0)? + w.i64_or("ephemeral_5m_input_tokens", 0)?
+                } else { 0 }
+                tally.add(day, text_at(r, "model")?, Counts {
+                    input_tokens: r.i64_or("uncached_input_tokens", 0)? + written,
+                    cached_tokens: r.i64_or("cache_read_input_tokens", 0)?,
+                    output_tokens: r.i64_or("output_tokens", 0)?,
+                })
+            }
+        }
+    }
+    for body in pages("$root/cost_report?$span&group_by[]=description", headers, "next_page", "page")? {
+        let buckets = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+        while buckets.next_elem()? is .Some(bucket) {
+            let day = first_of(bucket.field("starting_at")?.as_str()?, 10)
+            let rows = array_at(bucket, "results")?
+            while rows.next_elem()? is .Some(r) {
+                let model = text_at(r, "model")?
+                // Web search and code execution have no model, so their description names them.
+                let name = if model.is_empty() { text_at(r, "description")? } else { model }
+                // Anthropic reports cents, as a decimal string.
+                tally.add(day, name, Counts { cost: amount(r.field("amount")?)? / 100.0 })
+            }
+        }
+    }
+    let keys: Vec<FoundKey> = []
+    for body in pages("$root/api_keys?limit=100", headers, "last_id", "after_id")? {
+        let listed = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+        while listed.next_elem()? is .Some(k) {
+            keys.push(FoundKey {
+                ext_id: k.field("id")?.as_str()?,
+                name: text_at(k, "name")?,
+                account: "",
+                status: if text_at(k, "status")? == "active" { "active" } else { "cancelled" },
+                hint: text_at(k, "partial_key_hint")?,
+                last_used: "",
+            })
+        }
+    }
+    Report { since, usage: tally.into_rows(), keys: .Some(keys) }
+}
+
+/// OpenAI Platform: tokens per model, dollars per model, and every project's API keys.
+pub fn read_openai(key: str) -> Report needs { Fetch, std.sys.Clock } fails { FetchError, std.json.Bad } {
+    let headers = ["Authorization: Bearer $key", "User-Agent: ai-dashboard/1"]
+    let first = day_ago(WINDOW_DAYS)
+    let since = std.time.format_date(first)
+    let root = "https://api.openai.com/v1/organization"
+    let span = "start_time=${std.time.days_from_civil(first) * 86_400}&bucket_width=1d&limit=31"
+    let tally = Tally.new("openai", "OpenAI")
+    for body in pages("$root/usage/completions?$span&group_by=model", headers, "next_page", "page")? {
+        let buckets = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+        while buckets.next_elem()? is .Some(bucket) {
+            let day = unix_day(bucket.field("start_time")?.as_i64()?)
+            let rows = array_at(bucket, "results")?
+            while rows.next_elem()? is .Some(r) {
+                let cached = r.i64_or("input_cached_tokens", 0)?
+                tally.add(day, text_at(r, "model")?, Counts {
+                    requests: r.i64_or("num_model_requests", 0)?,
+                    // OpenAI counts cached tokens inside input tokens.
+                    input_tokens: std.num.max(r.i64_or("input_tokens", 0)? - cached, 0),
+                    cached_tokens: cached,
+                    output_tokens: r.i64_or("output_tokens", 0)?,
+                })
+            }
+        }
+    }
+    for body in pages("$root/costs?$span&group_by=line_item", headers, "next_page", "page")? {
+        let buckets = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+        while buckets.next_elem()? is .Some(bucket) {
+            let day = unix_day(bucket.field("start_time")?.as_i64()?)
+            let rows = array_at(bucket, "results")?
+            while rows.next_elem()? is .Some(r) {
+                // A line item reads "model, input_tokens". The part before the comma is the model.
+                let line = text_at(r, "line_item")?
+                let model = if (try line.find(",")) is .Ok(at) { line[0..at].clone() } else { line }
+                tally.add(day, model, Counts { cost: amount(r.field("amount")?.field("value")?)? })
+            }
+        }
+    }
+    let projects: Vec<(str, str)> = []
+    for body in pages("$root/projects?limit=100", headers, "last_id", "after")? {
+        let found = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+        while found.next_elem()? is .Some(p) {
+            projects.push((p.field("id")?.as_str()?, text_at(p, "name")?))
+        }
+    }
+    let keys: Vec<FoundKey> = []
+    for p in projects {
+        let id: str = ""
+        std.url.encode_component(mut id, p.0)
+        for body in pages("$root/projects/$id/api_keys?limit=100", headers, "last_id", "after")? {
+            let listed = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "data")?
+            while listed.next_elem()? is .Some(k) {
+                keys.push(FoundKey {
+                    ext_id: k.field("id")?.as_str()?,
+                    name: k.opt_str("name")? ?? "Unnamed key",
+                    account: p.1.clone(),
+                    status: "active",
+                    hint: text_at(k, "redacted_value")?,
+                    last_used: unix_day(k.opt_i64("last_used_at")? ?? 0),
+                })
+            }
+        }
+    }
+    Report { since, usage: tally.into_rows(), keys: .Some(keys) }
+}
+
+/// OpenRouter: 30 days of activity, the credit balance, and every key with its own spending.
+pub fn read_openrouter(key: str) -> Report needs { Fetch, std.sys.Clock } fails { FetchError, std.json.Bad } {
+    let headers: Vec<str> = ["Authorization: Bearer $key"]
+    let since = std.time.format_date(day_ago(WINDOW_DAYS))
+    let now = now_text()
+    let root = "https://openrouter.ai/api/v1"
+    let meters: Vec<Meter> = []
+
+    let credits = Fetch.get(Ask { url: "$root/credits", headers: headers.clone() })?
+    let c = std.json.Cursor.new(std.bytes.of_str(credits)).field("data")?
+    let cap = c.f64_or("total_credits", 0.0)?
+    let used = c.f64_or("total_usage", 0.0)?
+    meters.push(Meter {
+        source: "openrouter", label: "OpenRouter credits", unit: "USD", used: .Some(used), cap: .Some(cap),
+        remaining: .Some(cap - used), resets_on: "", updated_at: now,
+    })
+
+    let tally = Tally.new("openrouter", "OpenRouter")
+    let activity = Fetch.get(Ask { url: "$root/activity", headers: headers.clone() })?
+    let rows = array_at(std.json.Cursor.new(std.bytes.of_str(activity)), "data")?
+    while rows.next_elem()? is .Some(r) {
+        let cached = r.i64_or("cached_tokens", 0)?
+        tally.add(first_of(r.field("date")?.as_str()?, 10), text_at(r, "model")?, Counts {
+            requests: r.i64_or("requests", 0)?,
+            input_tokens: std.num.max(r.i64_or("prompt_tokens", 0)? - cached, 0),
+            cached_tokens: cached,
+            output_tokens: r.i64_or("completion_tokens", 0)?,
+            cost: r.f64_or("usage", 0.0)?,
+        })
+    }
+
+    let keys: Vec<FoundKey> = []
+    for _ in 0..MAX_PAGES {
+        let before = keys.len()
+        let key_list = Fetch.get(Ask { url: "$root/keys?include_disabled=true&offset=$before", headers: headers.clone() })?
+        let listed = array_at(std.json.Cursor.new(std.bytes.of_str(key_list)), "data")?
+        while listed.next_elem()? is .Some(k) {
+            keys.push(FoundKey {
+                ext_id: k.field("hash")?.as_str()?,
+                name: text_at(k, "name")?,
+                account: "",
+                status: if k.bool_or("disabled", false)? { "cancelled" } else { "active" },
+                hint: text_at(k, "label")?,
+                last_used: first_of(text_at(k, "last_used_at")?, 10),
+            })
+        }
+        if keys.len() == before { break }
+    }
+    Report { since, usage: tally.into_rows(), meters, keys: .Some(keys) }
+}
+
+/// DeepSeek: the prepaid balance. It has no usage report.
+pub fn read_deepseek(key: str) -> Report needs { Fetch, std.sys.Clock } fails { FetchError, std.json.Bad } {
+    let now = now_text()
+    let meters: Vec<Meter> = []
+    let body = Fetch.get(Ask { url: "https://api.deepseek.com/user/balance", headers: ["Authorization: Bearer $key"] })?
+    let balances = array_at(std.json.Cursor.new(std.bytes.of_str(body)), "balance_infos")?
+    while balances.next_elem()? is .Some(b) {
+        meters.push(Meter {
+            source: "deepseek", label: "DeepSeek balance", unit: b.field("currency")?.as_str()?,
+            used: .None, cap: .None, remaining: .Some(amount(b.field("total_balance")?)?), resets_on: "", updated_at: now.clone(),
+        })
+    }
+    Report { since: now, meters }
+}
+
+/// ElevenLabs: characters used this billing period, and when they reset.
+pub fn read_elevenlabs(key: str) -> Report needs { Fetch, std.sys.Clock } fails { FetchError, std.json.Bad } {
+    let now = now_text()
+    let body = Fetch.get(Ask { url: "https://api.elevenlabs.io/v1/user/subscription", headers: ["xi-api-key: $key"] })?
+    let c = std.json.Cursor.new(std.bytes.of_str(body))
+    let used = c.field("character_count")?.as_f64()?
+    let cap = c.field("character_limit")?.as_f64()?
+    let meter = Meter {
+        source: "elevenlabs", label: "ElevenLabs ${text_at(c, "tier")?} plan", unit: "characters",
+        used: .Some(used), cap: .Some(cap), remaining: .Some(cap - used),
+        resets_on: unix_day(c.opt_i64("next_character_count_reset_unix")? ?? 0), updated_at: now.clone(),
+    }
+    Report { since: now, meters: [move meter] }
+}

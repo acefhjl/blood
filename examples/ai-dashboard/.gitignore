@@ -1,0 +1,4 @@
+.blood/
+ai-dashboard
+*.db
+*.db-*

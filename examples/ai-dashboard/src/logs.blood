@@ -1,0 +1,135 @@
+/// Reads the usage that coding tools already write to this computer. Prompts and replies in those
+/// logs are never kept: only the day, the model and the token counts.
+namespace ai_dashboard
+
+/// How deep to look for log files below a tool's folder.
+const MAX_DEPTH: u64 = 8
+
+/// Every `.jsonl` file under `dir`. A folder that isn't there has none.
+priv fn log_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth == 0 { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => log_files(path, depth - 1, mut out)
+            .File => if e.name.ends_with(".jsonl") { out.push(move path) }
+            _ => ()
+        }
+    }
+}
+
+/// The day an RFC 3339 `timestamp` names, or `""`.
+priv fn log_day(timestamp: str) -> str {
+    if timestamp.len() < 10 || !timestamp.is_char_boundary(10) { return "" }
+    let day = timestamp[0..10].clone()
+    if (try std.time.parse_date(day)).is_ok() { day } else { "" }
+}
+
+/// One reply in a Claude Code log.
+struct Reply { day: str, model: str, counts: Counts }
+
+/// Claude Code writes a reply several times while it streams, and copies it into resumed sessions.
+/// The message id says which lines are the same reply, and the line with the most output is final.
+priv fn claude_line(line: str, mut seen: Map<str, u64>, mut replies: Vec<Reply>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let .Some(m) = c.opt_field("message")? else { return }
+    if !(m.kind()? is .Object) { return }
+    let .Some(u) = m.opt_field("usage")? else { return }
+    if !(u.kind()? is .Object) { return }
+    let model = text_at(m, "model")?
+    let day = log_day(text_at(c, "timestamp")?)
+    if day.is_empty() || model.is_empty() || model == "<synthetic>" { return }
+    let counts = Counts {
+        requests: 1,
+        input_tokens: u.i64_or("input_tokens", 0)? + u.i64_or("cache_creation_input_tokens", 0)?,
+        cached_tokens: u.i64_or("cache_read_input_tokens", 0)?,
+        output_tokens: u.i64_or("output_tokens", 0)?,
+    }
+    let id = text_at(m, "id")?
+    if !id.is_empty() {
+        let key = "$id ${text_at(c, "requestId")?}"
+        if seen.lookup(key) is .Some(i) {
+            if counts.output_tokens > replies[i].counts.output_tokens { replies[i].counts = counts }
+            return
+        }
+        seen.insert(move key, replies.len())
+    }
+    replies.push(Reply { day, model, counts })
+}
+
+/// Usage from Claude Code's logs under `root`, usually `~/.claude`.
+pub fn read_claude_code(root: str) -> Vec<Usage> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    log_files(std.path.join(root, "projects"), MAX_DEPTH, mut files)
+    let seen: Map<str, u64> = Map.new()
+    let replies: Vec<Reply> = []
+    for path in files {
+        let text = read_log(path)
+        for line in text.lines() {
+            // Most lines are prompts and tool output. Skip them without parsing.
+            if line.contains("\"usage\"") {
+                // A tool that is still running can leave a half-written last line.
+                claude_line(line, mut seen, mut replies) catch { std.json.Bad { .. } => () }
+            }
+        }
+    }
+    let tally = Tally.new("claude-code", "Claude Code")
+    for r in replies { tally.add(r.day, r.model, r.counts) }
+    tally.into_rows()
+}
+
+priv fn read_log(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    std.sys.decode_utf8_lossy(bytes)
+}
+
+/// Where a Codex session is while its log is read: the model in use, and the running token total.
+struct CodexState { model: str, total: i64 }
+
+/// Codex names the model on `turn_context` lines and reports tokens on `token_count` lines. It
+/// repeats a `token_count` when only the rate limits changed, so an unchanged total is skipped.
+priv fn codex_line(line: str, mut s: CodexState, mut tally: Tally) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let .Some(p) = c.opt_field("payload")? else { return }
+    if text_at(c, "type")? == "turn_context" {
+        let model = text_at(p, "model")?
+        if !model.is_empty() { s.model = model }
+        return
+    }
+    if text_at(p, "type")? != "token_count" { return }
+    let .Some(info) = p.opt_field("info")? else { return }
+    if !(info.kind()? is .Object) { return }
+    let total = info.field("total_token_usage")?.i64_or("total_tokens", 0)?
+    if total == s.total { return }
+    s.total = total
+    let last = info.field("last_token_usage")?
+    let day = log_day(text_at(c, "timestamp")?)
+    if day.is_empty() { return }
+    let cached = last.i64_or("cached_input_tokens", 0)?
+    tally.add(day, s.model, Counts {
+        requests: 1,
+        // Codex counts cached tokens inside input tokens.
+        input_tokens: std.num.max(last.i64_or("input_tokens", 0)? - cached, 0),
+        cached_tokens: cached,
+        output_tokens: last.i64_or("output_tokens", 0)?,
+    })
+}
+
+/// Usage from Codex's logs under `root`, usually `~/.codex`.
+pub fn read_codex(root: str) -> Vec<Usage> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    log_files(std.path.join(root, "sessions"), MAX_DEPTH, mut files)
+    log_files(std.path.join(root, "archived_sessions"), MAX_DEPTH, mut files)
+    let tally = Tally.new("codex", "Codex")
+    for path in files {
+        let s = CodexState { model: "unknown", total: 0 }
+        let text = read_log(path)
+        for line in text.lines() {
+            if line.contains("\"token_count\"") || line.contains("\"turn_context\"") {
+                codex_line(line, mut s, mut tally) catch { std.json.Bad { .. } => () }
+            }
+        }
+    }
+    tally.into_rows()
+}

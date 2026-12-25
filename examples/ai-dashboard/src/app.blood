@@ -1,0 +1,178 @@
+/// The local web app: one page, and the small JSON API behind it.
+///
+/// It answers only this computer. A web page elsewhere could still aim requests at
+/// `127.0.0.1`, so every request must name this address, and every change must carry a header
+/// that other sites can't send.
+namespace ai_dashboard
+
+pub const CHANGE_HEADER: str = "x-ai-dashboard"
+
+@derive(std.Json)
+pub struct SourceView {
+    pub id: str,
+    pub name: str,
+    pub env: str,
+    pub gives: str,
+    pub setup_url: str,
+    pub local: bool,
+    pub ready: bool,
+    pub last: Option<SyncRun>,
+}
+
+/// Everything the page shows.
+@derive(std.Json)
+pub struct State {
+    pub demo: bool,
+    pub today: str,
+    pub now: str,
+    pub budget: f64,
+    pub items: Vec<Item>,
+    pub usage: Vec<Usage>,
+    pub meters: Vec<Meter>,
+    pub sources: Vec<SourceView>,
+    pub env_keys: Vec<EnvKey>,
+}
+
+@derive(std.Json)
+struct Created { id: i64 }
+
+@derive(std.Json)
+struct BudgetBody { budget: f64 }
+
+@derive(std.Json)
+struct SpendBody { day: str, provider: str, model: str = "", cost: f64 }
+
+@derive(std.Json)
+struct SpendKey { day: str, provider: str, model: str = "" }
+
+pub fn state(demo: bool) -> State
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { sql.Error }
+{
+    let runs = sync_runs()?
+    let views: Vec<SourceView> = []
+    for s in sources() {
+        let last: Option<SyncRun> = .None
+        for r in runs { if r.source == s.id { last = .Some(r.clone()) } }
+        views.push(SourceView {
+            id: s.id.clone(), name: s.name.clone(), env: s.env.clone(), gives: s.gives.clone(), setup_url: s.setup_url.clone(),
+            local: !s.folder.is_empty(), ready: if demo { last.is_some() } else { is_ready(s) }, last,
+        })
+    }
+    State {
+        demo, today: std.time.format_date(day_ago(0)), now: now_text(), budget: budget()?, items: items()?,
+        usage: usage()?, meters: meters()?, sources: views, env_keys: if demo { [] } else { env_keys() },
+    }
+}
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/state"),
+        http.post_route("/api/items"),
+        http.route(.Put, "/api/items/{id}"),
+        http.delete_route("/api/items/{id}"),
+        http.post_route("/api/sync/{source}"),
+        http.post_route("/api/spend"),
+        http.post_route("/api/spend/remove"),
+        http.post_route("/api/budget"),
+    ]
+}
+
+/// A request the dashboard turned down, with the answer to send.
+struct Refusal { answer: http.Response }
+
+priv fn refusal(message: str) -> Refusal { Refusal { answer: refuse(400, message) } }
+
+priv fn refuse(status: u16, message: str) -> http.Response { http.Response.error_json(status, "refused", message) }
+
+/// Whether the request was sent to this app by name, and not through a name that someone else's
+/// DNS points at this computer.
+priv fn is_local(req: http.Request, port: u16) -> bool {
+    let host = req.header("host") ?? ""
+    host == "127.0.0.1:$port" || host == "localhost:$port"
+}
+
+priv fn id_of(req: http.Request) -> i64 {
+    std.num.parse_i64(req.param(0) ?? "") ?? 0
+}
+
+priv fn read_body<T: std.Json>(req: http.Request) -> T fails { Refusal } {
+    std.json.decode_bytes<T>(req.body_bytes()) catch { _ => fail refusal("That request wasn't filled in properly.") }
+}
+
+priv fn read_draft(req: http.Request) -> Draft fails { Refusal } {
+    let d = read_body<Draft>(req)?
+    if d.problem() is .Some(why) { fail refusal(why) }
+    d
+}
+
+priv fn read_spend(req: http.Request) -> Usage fails { Refusal } {
+    let b = read_body<SpendBody>(req)?
+    if (try std.time.parse_date(b.day)).is_err() { fail refusal("Pick a date.") }
+    if b.provider.trim().is_empty() { fail refusal("Say who you paid.") }
+    if !(b.cost > 0.0 && b.cost <= 1_000_000.0) { fail refusal("The amount must be more than 0.") }
+    if holds_secret("${b.provider}\n${b.model}") { fail refusal("That looks like an API key. Keep keys out of the dashboard.") }
+    Usage { day: b.day.clone(), provider: b.provider.trim(), model: b.model.trim(), source: BY_HAND.clone(), cost: b.cost }
+}
+
+priv fn respond(req: http.Request, demo: bool) -> http.Response
+    needs { sql.Db, Fetch, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, Refusal }
+{
+    match req.route_id() {
+        0 => http.Response.text(200, PAGE.clone()).with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+            .with_header("Referrer-Policy", "no-referrer")
+        1 => http.Response.json(200, state(demo)?)
+        2 => http.Response.json(201, Created { id: add_item(read_draft(req)?)? })
+        3 => if edit_item(id_of(req), read_draft(req)?)? { http.Response.no_content() } else { refuse(404, "That entry is gone.") }
+        4 => if remove_item(id_of(req))? { http.Response.no_content() } else { refuse(404, "That entry is gone.") }
+        5 => {
+            if demo { return refuse(400, "The demo doesn't sync.") }
+            let want = req.param(0) ?? ""
+            for s in sources() {
+                if s.id == want { return http.Response.json(200, sync(s)?) }
+            }
+            refuse(404, "There is no such source.")
+        }
+        6 => {
+            add_charge(read_spend(req)?)?
+            http.Response.no_content()
+        }
+        7 => {
+            let k = read_body<SpendKey>(req)?
+            remove_manual_usage(k.day, k.provider, k.model)?
+            http.Response.no_content()
+        }
+        8 => {
+            let b = read_body<BudgetBody>(req)?
+            if !(b.budget >= 0.0 && b.budget <= 1_000_000.0) { return refuse(400, "The budget must be 0 or more.") }
+            set_budget(b.budget)?
+            http.Response.no_content()
+        }
+        _ => refuse(404, "There is nothing here.")
+    }
+}
+
+pub layer Dashboard(port: u16, demo: bool): http.App
+    needs { sql.Db, Fetch, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let all = routes()
+        for i in 0..all.len() { b.add_endpoint(all[i], i.to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !is_local(req, port) { return refuse(403, "Open the dashboard at http://127.0.0.1:$port.") }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if !(req.method() is .Get | .Head) && req.header(CHANGE_HEADER).is_none() {
+            return refuse(403, "Changes have to come from the dashboard page.")
+        }
+        let answer = try { respond(req, demo)? } catch {
+            Refusal { answer } => answer,
+            err => refuse(500, "The dashboard couldn't read or save its file (${std.text.show(err)})."),
+        }
+        answer.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
+    }
+}
