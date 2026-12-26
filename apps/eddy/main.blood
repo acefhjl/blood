@@ -1,0 +1,52 @@
+/// `eddy WEB_DIR WASM OUT` packs the page, its scripts and the compiled simulation into one HTML
+/// file that needs nothing else.
+namespace eddy
+
+/// Fills every `{{name}}` in `page` with that file from `dir`. `eddy.wasm` becomes `wasm` as
+/// base64, which has no character a page could mistake for a tag.
+pub fn pack(page: str, dir: str, wasm: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let rest = page.clone()
+    loop {
+        let open = rest.find("{{") catch { NotFound => break }
+        let shut = rest.find("}}") catch { NotFound => break }
+        if shut < open { break }
+        out.push_str(rest[..open])
+        let name = rest[open + 2..shut].clone()
+        if name == "eddy.wasm" {
+            out.push_str(std.enc.base64_str(wasm, .Standard))
+        } else {
+            out.push_str(std.sys.Fs.read_text("$dir/$name")?)
+        }
+        rest = rest[shut + 2..].clone()
+    }
+    out.push_str(rest)
+    out
+}
+
+priv fn run(args: [str]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let page = std.sys.Fs.read_text("${args[0]}/page.html")?
+    let wasm = std.sys.Fs.read(args[1])?
+    std.sys.Fs.write(args[2], pack(page, args[0], wasm)?.into_vec())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: eddy WEB_DIR WASM OUT")
+            return 2
+        }
+        run(args) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("eddy: a page file isn't text")
+                return 1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("eddy: $path: $kind")
+                return 1
+            }
+        }
+    }
+    0
+}

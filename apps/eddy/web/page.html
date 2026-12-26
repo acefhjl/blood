@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Eddy fluid playground</title>
+<meta name="claude:search" content="Eddy is a touch playground for flowing ink, liquid and particle swarms. Drag to stir, pour and swirl, place fountains, magnets and whirlpools, and tune well over a hundred live settings. Save looks as presets and share them as short codes.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050607">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Eddy">
+<style>
+{{style.css}}
+</style>
+</head>
+<body>
+<main id="app">
+  <canvas id="stage" role="img" aria-label="Fluid and particle playground. Drag to play."></canvas>
+  <div id="marks"></div>
+  <div id="top">
+    <div class="cluster">
+      <button class="round" id="undo" type="button" aria-label="Undo" disabled></button>
+      <button class="round" id="redo" type="button" aria-label="Redo" disabled></button>
+    </div>
+    <div class="cluster">
+      <button class="round" id="pause" type="button" aria-label="Pause" aria-pressed="false"></button>
+      <button class="round" id="hide" type="button" aria-label="Hide controls"></button>
+    </div>
+  </div>
+  <div id="low">
+    <div id="toast" role="status" aria-live="polite" hidden></div>
+    <nav id="dock" aria-label="Playground">
+      <div id="tools" role="radiogroup" aria-label="What your finger does"></div>
+      <div id="actions">
+        <button class="wide" id="open-presets" type="button" aria-expanded="false" aria-controls="sheet">Presets</button>
+        <button class="wide" id="open-settings" type="button" aria-expanded="false" aria-controls="sheet">Settings</button>
+        <button class="square" id="surprise" type="button" aria-label="Surprise me"></button>
+        <button class="square" id="photo" type="button" aria-label="Take a picture"></button>
+        <button class="square" id="clear" type="button" aria-label="Clear the screen"></button>
+      </div>
+    </nav>
+    <section id="sheet" aria-label="Controls" hidden>
+      <header>
+        <div id="grip" aria-hidden="true"><i></i></div>
+        <div id="tabs" role="tablist"></div>
+        <button class="square" id="find" type="button" aria-label="Search settings" aria-pressed="false"></button>
+        <button class="square" id="close" type="button" aria-label="Close"></button>
+      </header>
+      <div id="body"></div>
+    </section>
+  </div>
+  <div id="shot" hidden>
+    <figure><img id="shot-image" alt="Your picture"><figcaption>Press and hold the picture to save it.</figcaption></figure>
+    <div class="line"><button class="wide" id="shot-save" type="button" hidden>Save</button><button class="wide" id="shot-close" type="button">Done</button></div>
+  </div>
+  <div id="stuck" hidden><p></p></div>
+</main>
+<script id="simulation" type="application/wasm-base64">{{eddy.wasm}}</script>
+<script type="module">
+{{engine.js}}
+{{picture.js}}
+{{panel.js}}
+{{app.js}}
+</script>
+</body>
+</html>

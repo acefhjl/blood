@@ -31,3 +31,4 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`bterm`](bterm/) | Standalone interactive terminal application built on `pkg/ui/terminal` |
 | [`btoml`](btoml/) | Comment-preserving TOML 1.1/1.0 query, edit, and formatter |
 | [`bwc`](bwc/) | Streaming `wc` (lines, words, bytes, UTF-8 chars, max line length) |
+| [`eddy`](eddy/) | Touch playground for ink, liquid and particle swarms, as a WebAssembly page |

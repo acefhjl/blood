@@ -1,0 +1,155 @@
+/// A whole setup as one line of text. Presets, sharing, saving and undo all use it.
+///
+/// Words are separated by spaces: `gravity=1.2` sets a knob, `gravity=1.2~sine,0.3,0.2,0` also
+/// makes it move (wave, depth, rate, phase), and `@magnet,x,y,power,size,angle,spread,tone,heat`
+/// places something, with `x` and `y` as shares of the screen. Knobs left at their starting value
+/// are left out. Reading skips any word it doesn't know, so an old code still opens.
+namespace eddy
+
+priv const CODE_MARK: str = "eddy1"
+
+/// Longest code [[World.read_code]] will look at.
+priv const CODE_LIMIT: u64 = 16384
+
+/// A number with at most four decimals and no trailing zeros.
+priv fn push_number(mut out: std.bytes.Bytes, value: f32) {
+    if value < 0.0 { out.push_byte('-') }
+    let n = (value.abs().to_f64() * 10000.0).round().to_u64()
+    out.push_u64(n / 10000)
+    let rest = n % 10000
+    if rest == 0 { return }
+    out.push_byte('.')
+    let unit: u64 = 1000
+    while rest > 0 {
+        out.push_byte('0' + (rest / unit).to_u8())
+        rest = rest % unit
+        unit /= 10
+    }
+}
+
+priv fn name_of(names: str, index: u64) -> str {
+    let all = names.split(",")
+    if index < all.len() { std.text.ascii_lower_str(all[index]) } else { "" }
+}
+
+priv fn index_of(names: str, name: str) -> Option<u64> {
+    let all = names.split(",")
+    for i in 0..all.len() {
+        if std.text.ascii_lower_str(all[i]) == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn number(text: str) -> Option<f32> {
+    let v = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    let x = v.to_f32()
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// The place of the knob called `key`.
+pub fn knob_named(key: str) -> Option<u64> {
+    for i in 0..KNOB_COUNT {
+        if KNOBS[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The world's setup as a code.
+pub fn World.write_code(w: World) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(CODE_MARK)
+    for i in 0..KNOB_COUNT {
+        let (s, m) = (KNOBS[i], w.motion[i])
+        let still = m.wave is .Off
+        if still && w.base[i] == s.start { continue }
+        out.push_byte(' ')
+        out.push_str(s.key)
+        out.push_byte('=')
+        push_number(mut out, w.base[i])
+        if still { continue }
+        out.push_byte('~')
+        out.push_str(name_of(WAVE_NAMES, std.arena.Ordinal.index(m.wave)))
+        for n in [m.depth, m.rate, m.phase] {
+            out.push_byte(',')
+            push_number(mut out, n)
+        }
+    }
+    for p in w.props {
+        out.push_str(" @")
+        out.push_str(name_of(PROP_NAMES, std.arena.Ordinal.index(p.kind)))
+        for n in [p.x / w.box.width, p.y / w.box.height, p.power, p.size, p.angle, p.spread, p.tone, p.heat] {
+            out.push_byte(',')
+            push_number(mut out, n)
+        }
+    }
+    out
+}
+
+/// Puts every knob, wave and prop back to how the app starts.
+pub fn World.reset(mut w: World) {
+    for i in 0..KNOB_COUNT {
+        w.base[i] = KNOBS[i].start
+        w.motion[i] = Motion {}
+    }
+    w.props.clear()
+}
+
+/// Applies a code over the starting setup and says whether it was one. Knobs that `keep` marks,
+/// and every knob the person locked, hold their value.
+pub fn World.read_code(mut w: World, code: str, keep_quality: bool) -> bool {
+    if code.len() > CODE_LIMIT { return false }
+    let words = code.trim().split(" ")
+    if words.is_empty() || words[0] != CODE_MARK { return false }
+    let held = [(w.base[i], w.motion[i]) for i in 0..KNOB_COUNT]
+    w.reset()
+    for word in words {
+        if word.starts_with("@") {
+            w.read_prop(word[1..])
+            continue
+        }
+        let eq = word.find("=") catch { NotFound => continue }
+        let .Some(knob) = knob_named(word[..eq]) else { continue }
+        let rest = word[eq + 1..]
+        let cut = rest.find("~") catch { NotFound => rest.len() }
+        if number(rest[..cut]) is .Some(v) { w.set(knob, v) }
+        if cut == rest.len() { continue }
+        let tail = rest[cut + 1..].clone()
+        let parts = tail.split(",")
+        if parts.len() != 4 { continue }
+        let .Some(wave) = index_of(WAVE_NAMES, parts[0]) else { continue }
+        let .Some(depth) = number(parts[1]) else { continue }
+        let .Some(rate) = number(parts[2]) else { continue }
+        let .Some(phase) = number(parts[3]) else { continue }
+        w.set_motion(knob, Motion { wave: std.arena.Ordinal.of(wave), depth, rate, phase })
+    }
+    for i in 0..KNOB_COUNT {
+        if w.locked[i] || (keep_quality && KNOBS[i].group is .Quality) {
+            w.base[i] = held[i].0
+            w.motion[i] = held[i].1
+        }
+    }
+    true
+}
+
+priv fn World.read_prop(mut w: World, word: str) {
+    let parts = word.split(",")
+    if parts.len() != 9 || w.props.len() >= PROP_LIMIT { return }
+    let .Some(kind) = index_of(PROP_NAMES, parts[0]) else { return }
+    let n: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let .Some(v) = number(parts[i + 1]) else { return }
+        n[i] = v
+    }
+    w.props.push(Prop {
+        kind: std.arena.Ordinal.of(kind), x: n[0].clamp(0.0, 1.0) * w.box.width, y: n[1].clamp(0.0, 1.0) * w.box.height,
+        power: n[2], size: n[3], angle: n[4], spread: n[5], tone: n[6], heat: n[7],
+    }.fit())
+}
+
+/// The prop with every setting in range.
+pub fn Prop.fit(p: Prop) -> Prop {
+    Prop {
+        kind: p.kind, x: p.x, y: p.y, power: p.power.clamp(-6.0, 6.0), size: p.size.clamp(0.03, 1.0),
+        angle: p.angle.clamp(-180.0, 180.0), spread: p.spread.clamp(0.0, 1.0), tone: p.tone.clamp(0.0, 1.0), heat: p.heat.clamp(0.0, 4.0),
+    }
+}

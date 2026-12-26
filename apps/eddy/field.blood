@@ -1,0 +1,141 @@
+/// The force field every layer feels: wind, turbulence, spin, magnets and whirls are baked once
+/// per frame into a coarse grid of accelerations that ink, sparks and liquid all read.
+namespace eddy
+
+/// World units per second squared at `Gravity` 1.
+pub const GRAVITY_UNIT: f32 = 1.6
+
+/// Nodes across the narrow side of the force grid.
+priv const FIELD_NODES: f32 = 44.0
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum PropKind { Fountain, Magnet, Whirl }
+
+pub const PROP_NAMES: str = "Fountain,Magnet,Whirl"
+pub const PROP_LIMIT: u64 = 16
+
+/// Something placed in the world. `power` is signed: a negative magnet repels and a negative
+/// whirl turns the other way. `angle` uses the knobs' convention, with 0 pointing down.
+@derive(Copy)
+pub struct Prop {
+    pub kind: PropKind
+    pub x: f32
+    pub y: f32
+    pub power: f32 = 1.0
+    pub size: f32 = 0.25
+    pub angle: f32 = 180.0
+    pub spread: f32 = 0.2
+    pub tone: f32 = 0.6
+    pub heat: f32 = 0.0
+}
+
+/// The unit vector for a knob angle in degrees.
+pub fn heading(degrees: f32) -> Vec2 {
+    let a = degrees * TAU / 360.0
+    Vec2 { x: -a.sin(), y: a.cos() }
+}
+
+pub struct Field {
+    pub nx: u64 = 0
+    pub ny: u64 = 0
+    /// Four floats a node: acceleration x, y, then two unused lanes [[tap4]] ignores.
+    pub cells: Vec<f32> = []
+    pub sx: f32 = 1.0
+    pub sy: f32 = 1.0
+    pub calm: bool = true
+}
+
+/// What [[Field.bake]] reads off the knobs.
+@derive(Copy)
+pub struct Weather {
+    pub time: f32
+    pub wind: f32
+    pub wind_angle: f32
+    pub gusts: f32
+    pub turbulence: f32
+    pub scale: f32
+    pub pace: f32
+    pub layers: u64
+    pub spin: f32
+    pub pull: f32
+}
+
+pub fn Field.fit(mut f: Field, box: Extent) {
+    let nx = std.num.clamp((box.width * FIELD_NODES).round().to_u64(), 4, 400)
+    let ny = std.num.clamp((box.height * FIELD_NODES).round().to_u64(), 4, 400)
+    f.sx = nx.to_f32() / box.width
+    f.sy = ny.to_f32() / box.height
+    if nx == f.nx && ny == f.ny { return }
+    f.nx = nx
+    f.ny = ny
+    f.cells.clear()
+    set_len(mut f.cells, (f.nx + 1) * (f.ny + 1) * 4, 0.0)
+    f.sx = f.nx.to_f32() / box.width
+    f.sy = f.ny.to_f32() / box.height
+}
+
+priv fn Prop.pull_at(p: Prop, x: f32, y: f32) -> Vec2 {
+    if p.kind is .Fountain { return Vec2 {} }
+    let (dx, dy) = (p.x - x, p.y - y)
+    let d2 = dx * dx + dy * dy
+    let size = p.size.max(0.02)
+    let d = (d2 + size * size * 0.02).sqrt()
+    let k = p.power * 5.0 / ((1.0 + d2 / (size * size)) * d)
+    if p.kind is .Whirl { Vec2 { x: dy * k, y: -dx * k } } else { Vec2 { x: dx * k, y: dy * k } }
+}
+
+pub fn Field.bake(mut f: Field, w: Weather, props: [Prop], box: Extent) {
+    f.calm = w.wind == 0.0 && w.turbulence == 0.0 && w.spin == 0.0 && w.pull == 0.0
+        && !props.any({ p => !(p.kind is .Fountain) && p.power != 0.0 })
+    if f.calm { return }
+    let hiss = noise.Noise { seed: 5 }
+    let blow = heading(w.wind_angle)
+    let (mid_x, mid_y) = (box.width * 0.5, box.height * 0.5)
+    let row = f.nx + 1
+    for j in 0..f.ny + 1 {
+        for i in 0..row {
+            let (x, y) = (i.to_f32() / f.sx, j.to_f32() / f.sy)
+            let (ax, ay): (f32, f32) = (0.0, 0.0)
+            if w.wind != 0.0 {
+                let gust = if w.gusts == 0.0 { 1.0 } else {
+                    1.0 + w.gusts * 1.8 * hiss.simplex3(x * 1.3 - blow.x * w.time * 0.9, y * 1.3 - blow.y * w.time * 0.9, w.time * 0.35).value
+                }
+                ax += blow.x * w.wind * gust
+                ay += blow.y * w.wind * gust
+            }
+            if w.turbulence != 0.0 {
+                let (scale, gain): (f32, f32) = (w.scale, w.turbulence)
+                for layer in 0..w.layers {
+                    let z = w.time * w.pace + layer.to_f32() * 19.7
+                    let s = hiss.simplex3(x * scale, y * scale, z)
+                    // The curl of a scalar field, so currents swirl without piling anything up.
+                    ax += s.gradient.y * gain * 0.55
+                    ay -= s.gradient.x * gain * 0.55
+                    scale *= 2.03
+                    gain *= 0.5
+                }
+            }
+            let (rx, ry) = (x - mid_x, y - mid_y)
+            ax += -ry * w.spin * 3.0 - rx * w.pull * 4.0
+            ay += rx * w.spin * 3.0 - ry * w.pull * 4.0
+            for p in props {
+                let a = p.pull_at(x, y)
+                ax += a.x
+                ay += a.y
+            }
+            let k = (j * row + i) * 4
+            f.cells[k] = ax
+            f.cells[k + 1] = ay
+        }
+    }
+}
+
+/// The baked acceleration at a world point, clamped to the grid.
+@inline
+pub fn Field.at(f: Field, x: f32, y: f32) -> Vec2 {
+    let gx = (x * f.sx).clamp(0.0, f.nx.to_f32() - 0.001)
+    let gy = (y * f.sy).clamp(0.0, f.ny.to_f32() - 0.001)
+    let v = tap4(f.cells, f.nx + 1, gx, gy)
+    Vec2 { x: v.lane(0), y: v.lane(1) }
+}

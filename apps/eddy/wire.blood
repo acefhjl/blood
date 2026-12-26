@@ -1,0 +1,378 @@
+/// The wasm boundary. The host owns the screen, the fingers and the clock; everything else is
+/// here. A handle names one [[World]], and every call with a dead handle is a harmless no-op.
+///
+/// Bulk data is copied into buffers the host allocated with `blood_alloc`. A `read_*` call
+/// answers how many items it wrote, or 0 when the buffer is too small.
+namespace eddy
+
+/// Floats per spark: x, y, velocity x, velocity y, palette place, size and fade together.
+pub const SPARK_FLOATS: u64 = 6
+
+/// Floats per drop: x, y, palette place, velocity x, velocity y.
+pub const DROP_FLOATS: u64 = 5
+
+/// Numbers in [[info]], in order: flow columns and rows, colour columns and rows, sparks, drops,
+/// 1 when walls are drawn, ramp version, world width, world height, seconds, props.
+pub const INFO_FLOATS: u64 = 12
+
+@export("eddy_open")
+pub fn open(width: f32, height: f32) -> u64 { std.hot.box_new<World>(World.open(width, height)) }
+
+@export("eddy_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<World>(handle) }
+
+@export("eddy_resize")
+pub fn resize(handle: u64, width: f32, height: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.resize(width, height)
+}
+
+@export("eddy_step")
+pub fn step(handle: u64, seconds: f32, ease: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.ease = if ease.is_finite() { ease.clamp(0.0, 1.0) } else { 0.0 }
+    w.step(seconds)
+}
+
+/// `phase` 0 is a finger down or moving, 1 is a finger lifted. Coordinates are screen shares.
+@export("eddy_touch")
+pub fn touch(handle: u64, id: u32, phase: u32, x: f32, y: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if phase == 0 { w.touch(id, x, y) } else { w.lift(id) }
+}
+
+@export("eddy_tool")
+pub fn tool(handle: u64, index: u32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if index < 7 { w.tool = std.arena.Ordinal.of(index.to_u64()) }
+}
+
+/// Gravity's direction from the phone, as shares of full gravity. A NaN forgets it.
+@export("eddy_lean")
+pub fn lean(handle: u64, x: f32, y: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.lean(x, y)
+}
+
+@export("eddy_hear")
+pub fn hear(handle: u64, level: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.hear(level)
+}
+
+@export("eddy_set")
+pub fn set(handle: u64, knob: u32, value: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.set(knob.to_u64(), value)
+}
+
+@export("eddy_move")
+pub fn set_motion(handle: u64, knob: u32, wave: u32, depth: f32, rate: f32, phase: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if wave < 8 { w.set_motion(knob.to_u64(), Motion { wave: std.arena.Ordinal.of(wave.to_u64()), depth, rate, phase }) }
+}
+
+@export("eddy_lock")
+pub fn lock(handle: u64, knob: u32, on: bool) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if knob < KNOB_COUNT { w.locked[knob.to_u64()] = on }
+}
+
+/// Seven floats per knob: set value, live value, wave, depth, rate, phase, 1 when locked.
+@export("eddy_read_knobs")
+pub fn read_knobs(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if out.len() < KNOB_COUNT * 7 { return 0 }
+    for i in 0..KNOB_COUNT {
+        let m = w.motion[i]
+        let row = [w.base[i], w.live[i], std.arena.Ordinal.index(m.wave).to_f32(), m.depth, m.rate, m.phase, if w.locked[i] { 1.0 } else { 0.0 }]
+        for k in 0..7 { out[i * 7 + k] = row[k] }
+    }
+    KNOB_COUNT.to_u32()
+}
+
+@export("eddy_preset")
+pub fn preset_apply(handle: u64, index: u32) -> bool {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return false }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if index >= PRESETS.len() { return false }
+    let known = w.read_code(PRESETS[index.to_u64()].code, true)
+    w.clear(true)
+    known
+}
+
+@export("eddy_shake")
+pub fn shake(handle: u64, seed: u32, amount: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if amount.is_finite() { w.shake(seed, amount) }
+}
+
+@export("eddy_clear")
+pub fn clear(handle: u64, walls: bool) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.clear(walls)
+}
+
+@export("eddy_read_code")
+pub fn read_code(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    copy_text(w.write_code(), mut out)
+}
+
+@export("eddy_write_code")
+pub fn write_code(handle: u64, code: [u8], keep_quality: bool) -> bool {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return false }
+    defer { std.hot.box_put<World>(handle, move w) }
+    let text = std.text.from_utf8_slice(code) catch { std.Malformed { .. } => return false }
+    w.read_code(text, keep_quality)
+}
+
+/// Adds a prop at a screen share and answers its place, or -1 when there is no room.
+@export("eddy_prop_add")
+pub fn prop_add(handle: u64, kind: u32, x: f32, y: f32) -> i32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return -1 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if kind >= 3 || w.props.len() >= PROP_LIMIT || !x.is_finite() || !y.is_finite() { return -1 }
+    w.props.push(Prop { kind: std.arena.Ordinal.of(kind.to_u64()), x: x.clamp(0.0, 1.0) * w.box.width, y: y.clamp(0.0, 1.0) * w.box.height })
+    w.props.len().to_i32() - 1
+}
+
+@export("eddy_prop_drop")
+pub fn prop_drop(handle: u64, index: u32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    w.forget(index.to_u64())
+}
+
+/// Settings by place: 0 kind, 1 x and 2 y as screen shares, 3 power, 4 size, 5 angle, 6 spread,
+/// 7 tone, 8 heat.
+@export("eddy_prop_set")
+pub fn prop_set(handle: u64, index: u32, setting: u32, value: f32) {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if index >= w.props.len() || !value.is_finite() { return }
+    let i = index.to_u64()
+    let p = w.props[i]
+    match setting {
+        0 => if value >= 0.0 && value < 3.0 { p.kind = std.arena.Ordinal.of(value.to_u64()) },
+        1 => p.x = value.clamp(0.0, 1.0) * w.box.width,
+        2 => p.y = value.clamp(0.0, 1.0) * w.box.height,
+        3 => p.power = value,
+        4 => p.size = value,
+        5 => p.angle = value,
+        6 => p.spread = value,
+        7 => p.tone = value,
+        8 => p.heat = value,
+        _ => return,
+    }
+    w.props[i] = p.fit()
+}
+
+/// Nine floats per prop, in [[prop_set]]'s order.
+@export("eddy_read_props")
+pub fn read_props(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if out.len() < w.props.len() * 9 { return 0 }
+    for i in 0..w.props.len() {
+        let p = w.props[i]
+        let row = [std.arena.Ordinal.index(p.kind).to_f32(), p.x / w.box.width, p.y / w.box.height, p.power, p.size, p.angle, p.spread, p.tone, p.heat]
+        for k in 0..9 { out[i * 9 + k] = row[k] }
+    }
+    w.props.len().to_u32()
+}
+
+@export("eddy_read_info")
+pub fn read_info(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    if out.len() < INFO_FLOATS { return 0 }
+    let row: [f32; 12] = [
+        w.ink.nx.to_f32(), w.ink.ny.to_f32(), w.ink.dye_width().to_f32(), w.ink.dye_height().to_f32(), w.sparks.len().to_f32(),
+        w.liquid.len().to_f32(), if w.ink.walled { 1.0 } else { 0.0 }, w.ramp_version.to_f32(), w.box.width, w.box.height,
+        w.time.rem_euclid(36000.0).to_f32(), w.props.len().to_f32(),
+    ]
+    for i in 0..INFO_FLOATS { out[i] = row[i] }
+    INFO_FLOATS.to_u32()
+}
+
+priv fn copy_floats(from: [f32], mut out: [f32]) -> u32 {
+    if out.len() < from.len() { return 0 }
+    std.slice.copy_from(mut out, from).to_u32()
+}
+
+priv fn copy_text(from: [u8], mut out: [u8]) -> u32 {
+    if out.len() < from.len() { return 0 }
+    std.slice.copy_from(mut out, from).to_u32()
+}
+
+/// Red, green, blue and heat per colour cell, ghost border included.
+@export("eddy_read_dye")
+pub fn read_dye(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    copy_floats(w.ink.dye, mut out)
+}
+
+/// Velocity x, velocity y, curl and pressure per flow cell, ghost border included.
+@export("eddy_read_flow")
+pub fn read_flow(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    copy_floats(w.ink.flow, mut out)
+}
+
+/// One float per flow cell, 1 inside a drawn wall, ghost border included.
+@export("eddy_read_wall")
+pub fn read_wall(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    copy_floats(w.ink.wall, mut out)
+}
+
+@export("eddy_read_ramp")
+pub fn read_ramp(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    copy_floats(w.ramp, mut out)
+}
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum SparkTone { Speed, Age, Direction, Kind, Position, Random }
+
+/// Live sparks only, [[SPARK_FLOATS]] each. The last float is the size share times the fade.
+@export("eddy_read_sparks")
+pub fn read_sparks(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    let count = w.sparks.len()
+    if out.len() < count * SPARK_FLOATS { return 0 }
+    let by: SparkTone = std.arena.Ordinal.of(w.dial(.SparkColour).to_u64())
+    let (range, vary, kinds) = (w.dial(.SparkRange), w.dial(.SparkVary), w.dial(.SwarmKinds).to_u64())
+    let forever = w.is_on(.SparkForever)
+    let n: u64 = 0
+    for i in 0..count {
+        let (age, life) = (w.sparks.age[i], w.sparks.life[i])
+        if !w.sparks.alive(i) { continue }
+        let (vx, vy, luck) = (w.sparks.vx[i], w.sparks.vy[i], w.sparks.luck[i])
+        let tone = match by {
+            .Speed => (vx * vx + vy * vy).sqrt() * 0.8 * range,
+            .Age => age / life * range,
+            .Direction => (2.0 * (vy.atan2(vx) / TAU + 0.5) - 1.0).abs() * range,
+            .Kind => (kind_of(luck, kinds).to_f32() + 0.7) / (kinds.to_f32() + 0.2) * range,
+            .Position => w.sparks.y[i] / w.box.height * range,
+            .Random => luck * range,
+        }
+        let fade = if forever { 1.0 } else { (age * 5.0).min(1.0) * ((life - age) / (life * 0.35)).min(1.0) }
+        out[n] = w.sparks.x[i]
+        out[n + 1] = w.sparks.y[i]
+        out[n + 2] = vx
+        out[n + 3] = vy
+        out[n + 4] = tone
+        out[n + 5] = fade * (1.0 - vary * (luck * 57.0).fract())
+        n += SPARK_FLOATS
+    }
+    (n / SPARK_FLOATS).to_u32()
+}
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum DropTone { Speed, Pressure, Direction, Poured, One }
+
+@export("eddy_read_drops")
+pub fn read_drops(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<World>(handle) else { return 0 }
+    defer { std.hot.box_put<World>(handle, move w) }
+    let count = w.liquid.len()
+    if out.len() < count * DROP_FLOATS { return 0 }
+    let by: DropTone = std.arena.Ordinal.of(w.dial(.LiquidColour).to_u64())
+    let (range, packing) = (w.dial(.LiquidRange), w.dial(.LiquidPacking))
+    for i in 0..count {
+        let (vx, vy) = (w.liquid.vx[i], w.liquid.vy[i])
+        let at = i * DROP_FLOATS
+        out[at] = w.liquid.x[i]
+        out[at + 1] = w.liquid.y[i]
+        out[at + 2] = match by {
+            .Speed => 0.32 + (vx * vx + vy * vy).sqrt() * 0.42 * range,
+            .Pressure => w.liquid.crowd[i] / packing * 0.5 * range,
+            .Direction => (2.0 * (vy.atan2(vx) / TAU + 0.5) - 1.0).abs() * range,
+            .Poured => w.liquid.tone[i] * range,
+            .One => range * 0.25,
+        }
+        out[at + 3] = vx
+        out[at + 4] = vy
+    }
+    count.to_u32()
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    out.push_str(text)
+    out.push_byte('"')
+}
+
+/// Everything the host needs to build its panel, as JSON. No text in the tables needs escaping,
+/// which a test holds them to.
+pub fn schema_json() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"groups\":[")
+    for i in 0..GROUP_NAMES.len() {
+        if i > 0 { out.push_byte(',') }
+        push_quoted(mut out, GROUP_NAMES[i])
+    }
+    out.push_str("],\"waves\":")
+    push_quoted(mut out, WAVE_NAMES)
+    out.push_str(",\"props\":")
+    push_quoted(mut out, PROP_NAMES)
+    out.push_str(",\"tools\":")
+    push_quoted(mut out, TOOL_NAMES)
+    out.push_str(",\"presets\":[")
+    for i in 0..PRESETS.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":\"${PRESETS[i].name}\",\"code\":\"${PRESETS[i].code}\"}")
+    }
+    out.push_str("],\"palettes\":[")
+    for i in 0..15 {
+        let stops = palette_stops(i + 1, [0, 0, 0, 0, 0])
+        for k in 0..5 {
+            if i + k > 0 { out.push_byte(',') }
+            out.push_u64(stops[k].to_u64())
+        }
+    }
+    out.push_str("],\"knobs\":[")
+    for i in 0..KNOB_COUNT {
+        let s = KNOBS[i]
+        if i > 0 { out.push_byte(',') }
+        let kind = match s.kind {
+            .Slide => "slide",
+            .Whole => "whole",
+            .Switch => "switch",
+            .List => "list",
+            .Swatch => "swatch",
+            .Angle => "angle",
+        }
+        let moves = if s.moves() { "1" } else { "0" }
+        out.push_str("{\"key\":\"${s.key}\",\"group\":${std.arena.Ordinal.index(s.group)},\"section\":\"${s.section}\",\"label\":\"${s.label}\"")
+        out.push_str(",\"kind\":\"$kind\",\"low\":${s.low},\"high\":${s.high},\"start\":${s.start},\"curve\":${s.curve}")
+        out.push_str(",\"options\":\"${s.options}\",\"help\":\"${s.help}\",\"moves\":$moves}")
+    }
+    out.push_str("]}")
+    out
+}
+
+@export("eddy_read_schema")
+pub fn read_schema(mut out: [u8]) -> u32 { copy_text(schema_json(), mut out) }

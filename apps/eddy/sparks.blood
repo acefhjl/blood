@@ -1,0 +1,396 @@
+/// Free particles. A fixed pool of slots: a dead slot is reborn at the birth area, or waits for
+/// the Pour tool or a fountain to claim it.
+namespace eddy
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Birth { Everywhere, Centre, Ring, Top, Bottom, Poured }
+
+pub struct Sparks {
+    pub x: Vec<f32> = []
+    pub y: Vec<f32> = []
+    pub vx: Vec<f32> = []
+    pub vy: Vec<f32> = []
+    /// Seconds lived, and seconds allowed. Below 0 a spark is still waiting to be born; a slot
+    /// with no life left to it is empty.
+    pub age: Vec<f32> = []
+    pub life: Vec<f32> = []
+    pub home_x: Vec<f32> = []
+    pub home_y: Vec<f32> = []
+    /// A fixed random number per spark: size, colour and kind all come from it.
+    pub luck: Vec<f32> = []
+    priv ax: Vec<f32> = []
+    priv ay: Vec<f32> = []
+    priv next: u64 = 0
+    priv stale: bool = false
+    priv cells: Cells = Cells {}
+    priv near: Vec<f32> = []
+    priv rules: Vec<f32> = []
+    priv rules_seed: u32 = 0
+    priv rules_kinds: u64 = 0
+}
+
+/// What [[Sparks.step]] reads off the knobs.
+@derive(Copy)
+pub struct SparkRules {
+    pub dt: f32
+    pub edges: Edges
+    pub birth: Birth
+    pub area: f32
+    pub life: f32
+    pub forever: bool
+    pub launch: f32
+    pub gravity: Vec2
+    pub drag: f32
+    pub carry: f32
+    pub field: f32
+    pub home: f32
+    pub jitter: f32
+    pub bounce: f32
+    pub limit: f32
+    pub stir: f32
+    pub ink: f32
+}
+
+@derive(Copy)
+pub struct SwarmRules {
+    pub sight: f32
+    pub space: f32
+    pub flock: f32
+    pub gather: f32
+    pub rules: f32
+    pub kinds: u64
+    pub seed: u32
+    pub core: f32
+    pub limit: u64
+}
+
+pub fn Sparks.len(s: Sparks) -> u64 { s.x.len() }
+
+priv fn Sparks.place(mut s: Sparks, i: u64, r: SparkRules, box: Extent, mut dice: Dice) {
+    let (mx, my) = (box.width * 0.5, box.height * 0.5)
+    let turn = dice.roll() * TAU
+    let (sin, cos) = turn.sin_cos()
+    let p = match r.birth {
+        .Everywhere | .Poured => Vec2 { x: dice.roll() * box.width, y: dice.roll() * box.height },
+        .Centre => {
+            let d = dice.roll().sqrt() * r.area * 0.5
+            Vec2 { x: mx + cos * d, y: my + sin * d }
+        }
+        .Ring => {
+            let d = 0.08 + r.area * 0.5 + dice.swing() * 0.012
+            Vec2 { x: mx + cos * d, y: my + sin * d }
+        }
+        .Top => Vec2 { x: mx + dice.swing() * box.width * 0.5 * r.area.max(0.02), y: 0.012 },
+        .Bottom => Vec2 { x: mx + dice.swing() * box.width * 0.5 * r.area.max(0.02), y: box.height - 0.012 },
+    }
+    let launch = r.launch * (0.4 + dice.roll() * 0.6)
+    let (lsin, lcos) = (dice.roll() * TAU).sin_cos()
+    s.x[i] = p.x.clamp(0.0, box.width)
+    s.y[i] = p.y.clamp(0.0, box.height)
+    s.vx[i] = lcos * launch
+    s.vy[i] = lsin * launch
+    s.home_x[i] = s.x[i]
+    s.home_y[i] = s.y[i]
+    s.age[i] = 0.0
+    s.life[i] = r.life * (0.5 + dice.roll())
+}
+
+/// Starts a slot off. A birth area that is a place, not the whole screen, hands its sparks out
+/// over one lifetime, so they stream from it instead of arriving in one clump.
+priv fn Sparks.sow(mut s: Sparks, i: u64, r: SparkRules, box: Extent, mut dice: Dice) {
+    if r.birth is .Poured {
+        s.age[i] = 0.0
+        s.life[i] = 0.0
+        return
+    }
+    s.place(i, r, box, mut dice)
+    s.age[i] = dice.roll() * if r.forever || r.birth is .Everywhere { s.life[i] } else { -r.life }
+}
+
+/// Whether the spark in slot `i` is out in the world.
+@inline
+pub fn Sparks.alive(s: Sparks, i: u64) -> bool { s.age[i] >= 0.0 && s.age[i] < s.life[i] }
+
+/// Sets the number of slots.
+pub fn Sparks.fit(mut s: Sparks, count: u64, r: SparkRules, box: Extent, mut dice: Dice) {
+    let had = s.len()
+    if had == count { return }
+    set_len(mut s.x, count, 0.0)
+    set_len(mut s.y, count, 0.0)
+    set_len(mut s.vx, count, 0.0)
+    set_len(mut s.vy, count, 0.0)
+    set_len(mut s.age, count, 0.0)
+    set_len(mut s.life, count, 0.0)
+    set_len(mut s.home_x, count, 0.0)
+    set_len(mut s.home_y, count, 0.0)
+    set_len(mut s.luck, count, 0.0)
+    set_len(mut s.ax, count, 0.0)
+    set_len(mut s.ay, count, 0.0)
+    if s.next >= count { s.next = 0 }
+    for i in had..std.num.max(count, had) {
+        s.luck[i] = dice.roll()
+        s.sow(i, r, box, mut dice)
+    }
+}
+
+/// Starts over on the next step, by the rules that hold then.
+pub fn Sparks.restart(mut s: Sparks) { s.stale = true }
+
+/// Throws one spark from a point, taking an empty slot or else the next in turn.
+pub fn Sparks.throw(mut s: Sparks, at: Vec2, v: Vec2, life: f32) {
+    let count = s.len()
+    if count == 0 { return }
+    let i = s.next
+    for _ in 0..12 {
+        if s.age[i] >= s.life[i] { break }
+        i = if i + 1 == count { 0 } else { i + 1 }
+    }
+    s.next = if i + 1 == count { 0 } else { i + 1 }
+    s.x[i] = at.x
+    s.y[i] = at.y
+    s.vx[i] = v.x
+    s.vy[i] = v.y
+    s.home_x[i] = at.x
+    s.home_y[i] = at.y
+    s.age[i] = 0.0
+    s.life[i] = life
+}
+
+/// The kind of a spark, from its fixed random number.
+@inline
+@overflow(wrap)
+pub fn kind_of(luck: f32, kinds: u64) -> u64 {
+    std.num.min((luck * kinds.to_f32()).to_u64(), kinds - 1)
+}
+
+priv fn Sparks.learn_rules(mut s: Sparks, seed: u32, kinds: u64) {
+    if s.rules_seed == seed && s.rules_kinds == kinds && !s.rules.is_empty() { return }
+    let dice = Dice.seeded(seed.wrapping_mul(7919).wrapping_add(13))
+    s.rules.clear()
+    for _ in 0..kinds * kinds { s.rules.push(dice.swing()) }
+    s.rules_seed = seed
+    s.rules_kinds = kinds
+}
+
+/// Adds what every spark's neighbours do to it into `ax` and `ay`. Sparks are visited bucket by
+/// bucket from a packed copy, so neighbours sit together in memory.
+@overflow(wrap)
+priv fn Sparks.swarm(mut s: Sparks, w: SwarmRules, edges: Edges, box: Extent) {
+    let count = s.len()
+    s.learn_rules(w.seed, w.kinds)
+    s.cells.build(s.x, s.y, count, w.sight, box)
+    set_len(mut s.near, count * 5, 0.0)
+    for k in 0..count {
+        let i = s.cells.order[k].to_u64()
+        // Empty slots are parked out of everyone's sight.
+        let alive = s.alive(i)
+        s.near[k * 5] = if alive { s.x[i] } else { -90.0 }
+        s.near[k * 5 + 1] = s.y[i]
+        s.near[k * 5 + 2] = s.vx[i]
+        s.near[k * 5 + 3] = s.vy[i]
+        s.near[k * 5 + 4] = kind_of(s.luck[i], w.kinds).to_f32()
+    }
+    let (nx, ny) = (s.cells.nx, s.cells.ny)
+    let wrapped = edges is .Wrap && nx >= 3 && ny >= 3
+    let (sight2, per) = (w.sight * w.sight, 1.0 / w.sight)
+    let core = w.core
+    for cy in 0..ny {
+        for cx in 0..nx {
+            let home = cy * nx + cx
+            for k in s.cells.start[home].to_u64()..s.cells.start[home + 1].to_u64() {
+                let (x, y) = (s.near[k * 5], s.near[k * 5 + 1])
+                if x < -50.0 { continue }
+                let (vx, vy) = (s.near[k * 5 + 2], s.near[k * 5 + 3])
+                let row = s.near[k * 5 + 4].to_u64() * w.kinds
+                let (ax, ay, sum_vx, sum_vy, sum_x, sum_y, seen): (f32, f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                let left = w.limit
+                for step in 0..9 {
+                    if left == 0 { break }
+                    // Its own bucket first, so a crowded spark still sees the closest ones.
+                    let (ox, oy) = NEARBY[step]
+                    let (bx, by) = (cx.to_i64() + ox, cy.to_i64() + oy)
+                    let (shift_x, shift_y): (f32, f32) = (0.0, 0.0)
+                    if bx < 0 || by < 0 || bx >= nx.to_i64() || by >= ny.to_i64() {
+                        if !wrapped { continue }
+                        if bx < 0 {
+                            bx += nx.to_i64()
+                            shift_x = -box.width
+                        } else if bx >= nx.to_i64() {
+                            bx -= nx.to_i64()
+                            shift_x = box.width
+                        }
+                        if by < 0 {
+                            by += ny.to_i64()
+                            shift_y = -box.height
+                        } else if by >= ny.to_i64() {
+                            by -= ny.to_i64()
+                            shift_y = box.height
+                        }
+                    }
+                    let bucket = by.to_u64() * nx + bx.to_u64()
+                    for m in s.cells.start[bucket].to_u64()..s.cells.start[bucket + 1].to_u64() {
+                        let dx = s.near[m * 5] + shift_x - x
+                        let dy = s.near[m * 5 + 1] + shift_y - y
+                        let d2 = dx * dx + dy * dy
+                        if d2 >= sight2 || d2 < 0.00000001 { continue }
+                        let d = d2.sqrt()
+                        let q = d * per
+                        let close = 1.0 - q
+                        let away = w.space * close * close * 3.0
+                        let pull = if w.rules == 0.0 { 0.0 } else if q < core {
+                            (q / core - 1.0) * 1.5
+                        } else {
+                            let mid = (2.0 * q - 1.0 - core).abs() / (1.0 - core)
+                            s.rules[row + s.near[m * 5 + 4].to_u64()] * (1.0 - mid)
+                        }
+                        let f = (pull * w.rules - away) / d
+                        ax += dx * f
+                        ay += dy * f
+                        sum_vx += s.near[m * 5 + 2]
+                        sum_vy += s.near[m * 5 + 3]
+                        sum_x += dx
+                        sum_y += dy
+                        seen += 1.0
+                        left -= 1
+                        if left == 0 { break }
+                    }
+                }
+                let i = s.cells.order[k].to_u64()
+                if seen > 0.0 {
+                    let share = 1.0 / seen
+                    ax += (sum_vx * share - vx) * w.flock * 2.5 + sum_x * share * per * w.gather * 1.6
+                    ay += (sum_vy * share - vy) * w.flock * 2.5 + sum_y * share * per * w.gather * 1.6
+                }
+                s.ax[i] += ax
+                s.ay[i] += ay
+            }
+        }
+    }
+}
+
+priv const NEARBY: [(i64, i64); 9] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+
+pub fn Sparks.step(
+    mut s: Sparks, r: SparkRules, swarm: Option<SwarmRules>, field: Field, strokes: [Stroke], mut ink: Ink, inky: bool,
+    ramp: [f32], box: Extent, mut dice: Dice,
+) {
+    let count = s.len()
+    if s.stale {
+        for i in 0..count { s.sow(i, r, box, mut dice) }
+        s.stale = false
+    }
+    std.slice.fill(mut s.ax.view_of_mut(), 0.0)
+    std.slice.fill(mut s.ay.view_of_mut(), 0.0)
+    if swarm is .Some(w) { s.swarm(w, r.edges, box) }
+    let calm = keep(r.drag, r.dt)
+    let follow = if inky { 1.0 - keep(r.carry, r.dt) } else { 0.0 }
+    let feels = !field.calm && r.field > 0.0
+    let touched = strokes.any({ t => !t.ink_only })
+    let kick = r.jitter * r.dt.sqrt()
+    let top2 = r.limit * r.limit
+    let stir = (r.stir * r.dt * 4.0).min(1.0)
+    let paint = (r.ink * r.dt * 5.0).min(1.0)
+    for i in 0..count {
+        if s.age[i] < 0.0 {
+            s.age[i] += r.dt
+            if s.age[i] < 0.0 { continue }
+            s.place(i, r, box, mut dice)
+        }
+        if !r.forever || s.life[i] <= 0.0 { s.age[i] += r.dt }
+        if s.age[i] >= s.life[i] {
+            if r.birth is .Poured { continue }
+            s.place(i, r, box, mut dice)
+        }
+        let (x, y) = (s.x[i], s.y[i])
+        let ax = s.ax[i] + r.gravity.x
+        let ay = s.ay[i] + r.gravity.y
+        if feels {
+            let a = field.at(x, y)
+            ax += a.x * r.field
+            ay += a.y * r.field
+        }
+        if r.home > 0.0 {
+            ax += (s.home_x[i] - x) * r.home
+            ay += (s.home_y[i] - y) * r.home
+        }
+        let (vx, vy) = ((s.vx[i] + ax * r.dt) * calm, (s.vy[i] + ay * r.dt) * calm)
+        if kick > 0.0 {
+            vx += dice.swing() * kick
+            vy += dice.swing() * kick
+        }
+        if follow > 0.0 {
+            let flow = ink.velocity(x, y)
+            vx += (flow.x - vx) * follow
+            vy += (flow.y - vy) * follow
+        }
+        if touched {
+            let gone = false
+            for t in strokes {
+                if t.ink_only { continue }
+                if t.erases(x, y) { gone = true }
+                let v = t.sway(x, y, Vec2 { x: vx, y: vy }, r.dt)
+                vx = v.x
+                vy = v.y
+            }
+            if gone {
+                s.age[i] = s.life[i]
+                continue
+            }
+        }
+        let speed2 = vx * vx + vy * vy
+        if speed2 > top2 {
+            let k = r.limit / speed2.sqrt()
+            vx *= k
+            vy *= k
+        }
+        x += vx * r.dt
+        y += vy * r.dt
+        match r.edges {
+            .Walls => {
+                if x < 0.0 {
+                    x = 0.0
+                    vx = -vx * r.bounce
+                } else if x > box.width {
+                    x = box.width
+                    vx = -vx * r.bounce
+                }
+                if y < 0.0 {
+                    y = 0.0
+                    vy = -vy * r.bounce
+                } else if y > box.height {
+                    y = box.height
+                    vy = -vy * r.bounce
+                }
+            }
+            .Open => if x < -0.06 || y < -0.06 || x > box.width + 0.06 || y > box.height + 0.06 {
+                s.age[i] = s.life[i]
+                if r.birth is .Poured || r.forever { s.life[i] = 0.0 }
+                continue
+            },
+            .Wrap => {
+                x = wrap_into(x, box.width)
+                y = wrap_into(y, box.height)
+            }
+        }
+        if ink.walled && ink.wall_at(x, y) > 0.5 {
+            let n = ink.way_out(x, y)
+            let into = vx * n.x + vy * n.y
+            if into < 0.0 {
+                vx -= n.x * into * (1.0 + r.bounce)
+                vy -= n.y * into * (1.0 + r.bounce)
+            }
+            let step = box.width / ink.nx.to_f32() * 0.5
+            x = (x + n.x * step).clamp(0.0, box.width)
+            y = (y + n.y * step).clamp(0.0, box.height)
+        }
+        s.x[i] = x
+        s.y[i] = y
+        s.vx[i] = vx
+        s.vy[i] = vy
+        if inky {
+            if stir > 0.0 { ink.nudge(x, y, Vec2 { x: vx, y: vy }, stir) }
+            if paint > 0.0 { ink.dab(x, y, ramp_at(ramp, s.luck[i]), paint) }
+        }
+    }
+}

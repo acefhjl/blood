@@ -1,0 +1,708 @@
+/// The ink: an incompressible fluid on a grid (Stam's stable fluids with vorticity confinement),
+/// carrying colour and heat on a finer grid of its own.
+///
+/// Each step adds forces, removes divergence with red-black over-relaxation, then moves velocity
+/// and colour along the flow. Cells are addressed with a one-cell ghost border: cell `(i, j)`,
+/// for `i` in `1..=nx`, is centred at `((i - 0.5) * width / nx, ...)`.
+namespace eddy
+
+pub struct Ink {
+    pub nx: u64 = 0
+    pub ny: u64 = 0
+    /// Colour cells per flow cell, along each side.
+    pub fine: u64 = 1
+    pub box: Extent = Extent { width: 1.0, height: 1.0 }
+    pub u: Vec<f32> = []
+    pub v: Vec<f32> = []
+    priv u0: Vec<f32> = []
+    priv v0: Vec<f32> = []
+    priv p: Vec<f32> = []
+    priv div: Vec<f32> = []
+    priv curl: Vec<f32> = []
+    /// 0 is open and 1 is wall, at flow resolution.
+    pub wall: Vec<f32> = []
+    pub walled: bool = false
+    /// Velocity x, velocity y, curl and pressure per flow cell, for reading by the other layers
+    /// and the renderer.
+    pub flow: Vec<f32> = []
+    /// Linear red, green, blue and heat per colour cell.
+    pub dye: Vec<f32> = []
+    priv dye1: Vec<f32> = []
+    priv dye2: Vec<f32> = []
+    priv trace: Vec<f32> = []
+}
+
+/// What [[Ink.step]] reads off the knobs.
+pub struct Flow {
+    pub dt: f32
+    pub edges: Edges
+    pub fade: f32
+    pub drag: f32
+    pub swirl: f32
+    pub viscosity: f32
+    pub spread: f32
+    pub sharpness: f32
+    pub field: f32
+    pub lift: f32
+    pub cooling: f32
+    pub swell: f32
+    pub weight: f32
+    pub memory: f32
+    pub passes: u64
+    pub gravity: Vec2
+}
+
+pub fn Ink.stride(k: Ink) -> u64 { k.nx + 2 }
+
+pub fn Ink.dye_width(k: Ink) -> u64 { k.nx * k.fine }
+
+pub fn Ink.dye_height(k: Ink) -> u64 { k.ny * k.fine }
+
+/// Sizes the grids for `detail` flow cells across the narrow side. A size that changed carries
+/// the old colour, motion and walls over by resampling.
+pub fn Ink.fit(mut k: Ink, box: Extent, detail: f32, fine: u64) {
+    let nx = std.num.clamp((box.width * detail).round().to_u64(), 8, 640)
+    let ny = std.num.clamp((box.height * detail).round().to_u64(), 8, 640)
+    if nx == k.nx && ny == k.ny && fine == k.fine { return }
+    let old = std.mem.replace(mut k, Ink { nx, ny, fine, box })
+    let cells = (nx + 2) * (ny + 2)
+    let fine_cells = (nx * fine + 2) * (ny * fine + 2)
+    k.u = Vec.filled<f32>(cells, 0.0)
+    k.v = Vec.filled<f32>(cells, 0.0)
+    k.u0 = Vec.filled<f32>(cells, 0.0)
+    k.v0 = Vec.filled<f32>(cells, 0.0)
+    k.p = Vec.filled<f32>(cells, 0.0)
+    k.div = Vec.filled<f32>(cells, 0.0)
+    k.curl = Vec.filled<f32>(cells, 0.0)
+    k.wall = Vec.filled<f32>(cells, 0.0)
+    k.flow = Vec.filled<f32>(cells * 4, 0.0)
+    k.dye = Vec.filled<f32>(fine_cells * 4, 0.0)
+    k.dye1 = Vec.filled<f32>(fine_cells * 4, 0.0)
+    k.dye2 = Vec.filled<f32>(fine_cells * 4, 0.0)
+    k.trace = Vec.filled<f32>(fine_cells * 2, 0.0)
+    if old.nx == 0 { return }
+    k.walled = old.walled
+    let (rx, ry) = (old.nx.to_f32() / nx.to_f32(), old.ny.to_f32() / ny.to_f32())
+    for j in 1..ny + 1 {
+        for i in 1..nx + 1 {
+            let gx = ((i.to_f32() - 0.5) * rx + 0.5).clamp(1.0, old.nx.to_f32())
+            let gy = ((j.to_f32() - 0.5) * ry + 0.5).clamp(1.0, old.ny.to_f32())
+            let at = j * (nx + 2) + i
+            k.u[at] = tap(old.u, old.nx + 2, gx, gy)
+            k.v[at] = tap(old.v, old.nx + 2, gx, gy)
+            k.wall[at] = tap(old.wall, old.nx + 2, gx, gy)
+        }
+    }
+    let (ow, oh, w, h) = (old.dye_width(), old.dye_height(), k.dye_width(), k.dye_height())
+    let (qx, qy) = (ow.to_f32() / w.to_f32(), oh.to_f32() / h.to_f32())
+    for j in 1..h + 1 {
+        for i in 1..w + 1 {
+            let gx = ((i.to_f32() - 0.5) * qx + 0.5).clamp(1.0, ow.to_f32())
+            let gy = ((j.to_f32() - 0.5) * qy + 0.5).clamp(1.0, oh.to_f32())
+            tap4(old.dye, ow + 2, gx, gy).store_slice(mut k.dye, (j * (w + 2) + i) * 4)
+        }
+    }
+}
+
+/// Bilinear read of a one-float grid, with the same rules as [[tap4]].
+@inline(always)
+@overflow(wrap)
+pub fn tap(cells: [f32], stride: u64, x: f32, y: f32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor())
+    let i = fy.to_u64() * stride + fx.to_u64()
+    let (tx, ty) = (x - fx, y - fy)
+    let top = cells[i] + (cells[i + 1] - cells[i]) * tx
+    let low = cells[i + stride] + (cells[i + stride + 1] - cells[i + stride]) * tx
+    top + (low - top) * ty
+}
+
+/// Keeps a back-traced cell coordinate readable: wrapped worlds go round, walls stop it at the
+/// rim, and an open edge lets it reach the ghost border, which stands for what is outside.
+@inline(always)
+priv fn confine(at: f32, cells: f32, edges: Edges) -> f32 {
+    if edges is .Wrap {
+        let t = if at < 0.5 { at + cells } else if at >= cells + 0.5 { at - cells } else { at }
+        return t.clamp(0.5, cells + 0.499)
+    }
+    if edges is .Open { return at.clamp(0.0, cells + 0.999) }
+    at.clamp(0.5, cells + 0.499)
+}
+
+/// Fills the ghost border. `side_x` scales what a left or right ghost copies from its neighbour
+/// and `side_y` does the same for top and bottom: -1 stops flow through a wall, 1 lets it slide.
+@overflow(wrap)
+priv fn frame(mut a: [f32], nx: u64, ny: u64, edges: Edges, side_x: f32, side_y: f32) {
+    let s = nx + 2
+    let bottom = (ny + 1) * s
+    if edges is .Wrap {
+        for j in 1..ny + 1 {
+            a[j * s] = a[j * s + nx]
+            a[j * s + nx + 1] = a[j * s + 1]
+        }
+        for i in 0..s {
+            a[i] = a[ny * s + i]
+            a[bottom + i] = a[s + i]
+        }
+        return
+    }
+    for j in 1..ny + 1 {
+        a[j * s] = a[j * s + 1] * side_x
+        a[j * s + nx + 1] = a[j * s + nx] * side_x
+    }
+    for i in 0..s {
+        a[i] = a[s + i] * side_y
+        a[bottom + i] = a[ny * s + i] * side_y
+    }
+}
+
+priv fn Ink.frame_velocity(mut k: Ink, edges: Edges) {
+    let stop: f32 = if edges is .Walls { -1.0 } else { 1.0 }
+    frame(mut k.u, k.nx, k.ny, edges, stop, 1.0)
+    frame(mut k.v, k.nx, k.ny, edges, 1.0, stop)
+}
+
+/// The ghost border for colour: walls repeat the rim, open edges hold nothing.
+@overflow(wrap)
+priv fn frame_dye(mut a: [f32], w: u64, h: u64, edges: Edges) {
+    let s = w + 2
+    let none = std.simd.f32x4.splat(0.0)
+    let (left, right, top, bottom) = match edges {
+        .Walls => (1u64, w, 1u64, h),
+        .Wrap => (w, 1u64, h, 1u64),
+        .Open => (0u64, 0u64, 0u64, 0u64),
+    }
+    let clear = edges is .Open
+    for j in 1..h + 1 {
+        let row = j * s
+        let l = if clear { none } else { std.simd.f32x4.load_slice(a, (row + left) * 4) }
+        let r = if clear { none } else { std.simd.f32x4.load_slice(a, (row + right) * 4) }
+        l.store_slice(mut a, row * 4)
+        r.store_slice(mut a, (row + w + 1) * 4)
+    }
+    for i in 0..s {
+        let t = if clear { none } else { std.simd.f32x4.load_slice(a, (top * s + i) * 4) }
+        let b = if clear { none } else { std.simd.f32x4.load_slice(a, (bottom * s + i) * 4) }
+        t.store_slice(mut a, i * 4)
+        b.store_slice(mut a, ((h + 1) * s + i) * 4)
+    }
+}
+
+/// One colour of a red-black over-relaxation sweep on the pressure equation. The ghost border
+/// must be fresh for each colour: over-relaxing against a stale wrapped edge feeds on itself.
+@overflow(wrap)
+priv fn relax(mut p: [f32], div: [f32], nx: u64, ny: u64, push: f32, colour: u64) {
+    let s = nx + 2
+    for j in 1..ny + 1 {
+        let at = j * s + 1 + (j + colour) % 2
+        let end = j * s + nx + 1
+        while at < end {
+            let mean = (p[at - 1] + p[at + 1] + p[at - s] + p[at + s] - div[at]) * 0.25
+            p[at] += (mean - p[at]) * push
+            at += 2
+        }
+    }
+}
+
+/// [[relax]] around drawn walls: a wall neighbour answers with the cell's own pressure, so
+/// nothing is pushed through it.
+@overflow(wrap)
+priv fn relax_walled(mut p: [f32], div: [f32], wall: [f32], nx: u64, ny: u64, push: f32, colour: u64) {
+    let s = nx + 2
+    for j in 1..ny + 1 {
+        let at = j * s + 1 + (j + colour) % 2
+        let end = j * s + nx + 1
+        while at < end {
+            if wall[at] < 0.5 {
+                let here = p[at]
+                let l = if wall[at - 1] > 0.5 { here } else { p[at - 1] }
+                let r = if wall[at + 1] > 0.5 { here } else { p[at + 1] }
+                let t = if wall[at - s] > 0.5 { here } else { p[at - s] }
+                let b = if wall[at + s] > 0.5 { here } else { p[at + s] }
+                p[at] = here + ((l + r + t + b - div[at]) * 0.25 - here) * push
+            }
+            at += 2
+        }
+    }
+}
+
+/// Takes the average source out of a closed world. Nothing can flow in or out of one, so a net
+/// source has no answer and the pressure would climb for ever.
+@overflow(wrap)
+priv fn Ink.balance(mut k: Ink) {
+    let s = k.nx + 2
+    let (sum, seen): (f64, f64) = (0.0, 0.0)
+    for j in 1..k.ny + 1 {
+        for at in j * s + 1..j * s + k.nx + 1 {
+            if k.wall[at] > 0.5 { continue }
+            sum += k.div[at].to_f64()
+            seen += 1.0
+        }
+    }
+    if seen == 0.0 { return }
+    let mean = (sum / seen).to_f32()
+    for d in mut k.div { d -= mean }
+}
+
+/// Implicit diffusion of one velocity component by a few Gauss-Seidel passes.
+@overflow(wrap)
+priv fn thicken(mut a: [f32], from: [f32], nx: u64, ny: u64, amount: f32) {
+    let s = nx + 2
+    let share = 1.0 / (1.0 + 4.0 * amount)
+    for j in 1..ny + 1 {
+        for at in j * s + 1..j * s + nx + 1 {
+            a[at] = (from[at] + (a[at - 1] + a[at + 1] + a[at - s] + a[at + s]) * amount) * share
+        }
+    }
+}
+
+/// Lays the strokes into velocity and colour, before the solve.
+pub fn Ink.brush(mut k: Ink, strokes: [Stroke], ramp: [f32], dt: f32) {
+    let s = k.nx + 2
+    let (hx, hy) = (k.box.width / k.nx.to_f32(), k.box.height / k.ny.to_f32())
+    for stroke in strokes {
+        let r = stroke.radius.max(hx * 1.5)
+        let inv = 1.0 / (r * r)
+        let (x0, x1) = (stroke.from.x.min(stroke.to.x) - r, stroke.from.x.max(stroke.to.x) + r)
+        let (y0, y1) = (stroke.from.y.min(stroke.to.y) - r, stroke.from.y.max(stroke.to.y) + r)
+        let (i0, i1) = (std.num.max((x0 / hx).to_u64(), 1), std.num.min((x1 / hx).to_u64() + 2, k.nx + 1))
+        let (j0, j1) = (std.num.max((y0 / hy).to_u64(), 1), std.num.min((y1 / hy).to_u64() + 2, k.ny + 1))
+        for j in j0..j1 {
+            for i in i0..i1 {
+                let o = stroke.offset((i.to_f32() - 0.5) * hx, (j.to_f32() - 0.5) * hy)
+                let d2 = o.x * o.x + o.y * o.y
+                let w = bump(d2 * inv)
+                if w == 0.0 { continue }
+                let at = j * s + i
+                match stroke.tool {
+                    .Push | .Pour => {
+                        let grip = 1.0 - keep(w * stroke.force * 30.0, dt)
+                        k.u[at] += (stroke.velocity.x - k.u[at]) * grip
+                        k.v[at] += (stroke.velocity.y - k.v[at]) * grip
+                    }
+                    .Swirl => {
+                        let turn = w * stroke.force * 34.0 * dt / r
+                        k.u[at] += o.y * turn
+                        k.v[at] -= o.x * turn
+                    }
+                    .Wall => {
+                        // Part-filled cells keep the drawn edge smooth; the solver counts a cell
+                        // as solid from a half up.
+                        let filled = ((0.55 - (d2 * inv).sqrt()) * r / hx + 0.5).clamp(0.0, 1.0)
+                        k.wall[at] = k.wall[at].max(filled)
+                        k.walled = true
+                    }
+                    .Erase => if d2 * inv < 1.0 { k.wall[at] = 0.0 },
+                    .Pull | .Scatter => {}
+                }
+            }
+        }
+        if stroke.tool is .Wall { continue }
+        k.stain(stroke, ramp, dt)
+    }
+}
+
+/// The colour half of [[Ink.brush]], on the fine grid.
+priv fn Ink.stain(mut k: Ink, stroke: Stroke, ramp: [f32], dt: f32) {
+    let erase = stroke.tool is .Erase
+    if !erase && stroke.ink <= 0.0 && stroke.heat <= 0.0 { return }
+    let (w, h) = (k.dye_width(), k.dye_height())
+    let s = w + 2
+    let (hx, hy) = (k.box.width / w.to_f32(), k.box.height / h.to_f32())
+    let r = stroke.radius.max(hx * 1.5)
+    let inv = 1.0 / (r * r)
+    let (x0, x1) = (stroke.from.x.min(stroke.to.x) - r, stroke.from.x.max(stroke.to.x) + r)
+    let (y0, y1) = (stroke.from.y.min(stroke.to.y) - r, stroke.from.y.max(stroke.to.y) + r)
+    let (i0, i1) = (std.num.max((x0 / hx).to_u64(), 1), std.num.min((x1 / hx).to_u64() + 2, w + 1))
+    let (j0, j1) = (std.num.max((y0 / hy).to_u64(), 1), std.num.min((y1 / hy).to_u64() + 2, h + 1))
+    let c = ramp_at(ramp, stroke.tone)
+    // Blend towards the colour rather than piling it up, so a held finger never burns to white.
+    let target = std.simd.f32x4.from_array([c[0] * stroke.ink, c[1] * stroke.ink, c[2] * stroke.ink, stroke.heat])
+    let rate = 14.0 * dt
+    for j in j0..j1 {
+        for i in i0..i1 {
+            let o = stroke.offset((i.to_f32() - 0.5) * hx, (j.to_f32() - 0.5) * hy)
+            let g = bump((o.x * o.x + o.y * o.y) * inv)
+            if g == 0.0 { continue }
+            let at = (j * s + i) * 4
+            let now = std.simd.f32x4.load_slice(k.dye, at)
+            if erase {
+                (now * std.simd.f32x4.splat(1.0 - g)).store_slice(mut k.dye, at)
+                continue
+            }
+            let mix = (g * rate).min(1.0)
+            let heat_mix = if stroke.heat > 0.0 { mix } else { 0.0 }
+            let ink_mix = if stroke.ink > 0.0 { mix } else { 0.0 }
+            let m = std.simd.f32x4.from_array([ink_mix, ink_mix, ink_mix, heat_mix])
+            (now + (target - now) * m).store_slice(mut k.dye, at)
+        }
+    }
+}
+
+/// Swelling and shrinking: strokes and magnets that push or pull act as sources and sinks,
+/// because an incompressible fluid can't otherwise feel a force that points straight in.
+priv fn Ink.breathe(mut k: Ink, strokes: [Stroke], props: [Prop], reach: f32) {
+    let s = k.nx + 2
+    let (hx, hy) = (k.box.width / k.nx.to_f32(), k.box.height / k.ny.to_f32())
+    for j in 1..k.ny + 1 {
+        for i in 1..k.nx + 1 {
+            let (x, y) = ((i.to_f32() - 0.5) * hx, (j.to_f32() - 0.5) * hy)
+            let source: f32 = 0.0
+            for stroke in strokes {
+                let sign: f32 = if stroke.tool is .Scatter { 1.0 } else if stroke.tool is .Pull { -1.0 } else { 0.0 }
+                if sign == 0.0 { continue }
+                let o = stroke.offset(x, y)
+                source += sign * stroke.force * 22.0 * bump((o.x * o.x + o.y * o.y) / (stroke.radius * stroke.radius))
+            }
+            for p in props {
+                if p.kind is .Magnet {
+                    let (dx, dy) = (p.x - x, p.y - y)
+                    let r = p.size * 0.5 + hx
+                    source -= p.power * reach * 6.0 * bump((dx * dx + dy * dy) / (r * r))
+                }
+            }
+            k.div[j * s + i] -= source * hx * hx
+        }
+    }
+}
+
+priv fn breathes(strokes: [Stroke], props: [Prop]) -> bool {
+    strokes.any({ s => s.tool is .Scatter | .Pull }) || props.any({ p => p.kind is .Magnet && p.power != 0.0 })
+}
+
+/// Adds body forces: the shared field, heat lift, ink weight, curl and drag.
+@overflow(wrap)
+priv fn Ink.push(mut k: Ink, f: Flow, field: Field) {
+    let s = k.nx + 2
+    let (nx, ny, fine) = (k.nx, k.ny, k.fine)
+    let (hx, hy) = (k.box.width / nx.to_f32(), k.box.height / ny.to_f32())
+    let calm = keep(f.drag, f.dt)
+    if !field.calm && f.field > 0.0 {
+        let g = f.field * f.dt
+        for j in 1..ny + 1 {
+            for i in 1..nx + 1 {
+                let a = field.at((i.to_f32() - 0.5) * hx, (j.to_f32() - 0.5) * hy)
+                k.u[j * s + i] += a.x * g
+                k.v[j * s + i] += a.y * g
+            }
+        }
+    }
+    if f.lift != 0.0 || f.weight != 0.0 {
+        let ds = nx * fine + 2
+        let half = fine / 2 + 1
+        let (lx, ly) = (f.gravity.x * f.dt * 1.4, f.gravity.y * f.dt * 1.4)
+        for j in 1..ny + 1 {
+            for i in 1..nx + 1 {
+                let d = (((j - 1) * fine + half) * ds + (i - 1) * fine + half) * 4
+                let body = (k.dye[d] + k.dye[d + 1] + k.dye[d + 2]) * f.weight * 0.5 - k.dye[d + 3] * f.lift
+                k.u[j * s + i] += lx * body
+                k.v[j * s + i] += ly * body
+            }
+        }
+    }
+    k.frame_velocity(f.edges)
+    // Curl is stored per second, so it doesn't change with the grid size.
+    let (cx, cy) = (0.5 / hx, 0.5 / hy)
+    for j in 1..ny + 1 {
+        for at in j * s + 1..j * s + nx + 1 {
+            k.curl[at] = (k.v[at + 1] - k.v[at - 1]) * cx - (k.u[at + s] - k.u[at - s]) * cy
+        }
+    }
+    let gain = f.swirl * 20.0 * hx * f.dt
+    for j in 1..ny + 1 {
+        for at in j * s + 1..j * s + nx + 1 {
+            if gain > 0.0 {
+                let gx = k.curl[at + 1].abs() - k.curl[at - 1].abs()
+                let gy = k.curl[at + s].abs() - k.curl[at - s].abs()
+                let n = gain * k.curl[at] / ((gx * gx + gy * gy).sqrt() + 0.0001)
+                k.u[at] += gy * n
+                k.v[at] -= gx * n
+            }
+            k.u[at] = (k.u[at] * calm).clamp(-TOP_FLOW, TOP_FLOW)
+            k.v[at] = (k.v[at] * calm).clamp(-TOP_FLOW, TOP_FLOW)
+        }
+    }
+}
+
+/// The fastest the ink may flow, in world units per second.
+priv const TOP_FLOW: f32 = 12.0
+
+priv fn Ink.stop_at_walls(mut k: Ink) {
+    if !k.walled { return }
+    for at in 0..k.u.len() {
+        if k.wall[at] > 0.5 {
+            k.u[at] = 0.0
+            k.v[at] = 0.0
+        }
+    }
+}
+
+/// Makes the flow divergence-free. Pressure is in velocity units, with the cell size folded in.
+@overflow(wrap)
+priv fn Ink.project(mut k: Ink, f: Flow, strokes: [Stroke], props: [Prop]) {
+    let (nx, ny, s) = (k.nx, k.ny, k.nx + 2)
+    let hx = k.box.width / nx.to_f32()
+    k.stop_at_walls()
+    k.frame_velocity(f.edges)
+    for j in 1..ny + 1 {
+        for at in j * s + 1..j * s + nx + 1 {
+            k.div[at] = (k.u[at + 1] - k.u[at - 1] + k.v[at + s] - k.v[at - s]) * 0.5 * hx
+        }
+    }
+    if breathes(strokes, props) { k.breathe(strokes, props, f.field) }
+    if f.swell > 0.0 {
+        let (ds, half) = (nx * k.fine + 2, k.fine / 2 + 1)
+        for j in 1..ny + 1 {
+            for i in 1..nx + 1 {
+                let d = (((j - 1) * k.fine + half) * ds + (i - 1) * k.fine + half) * 4 + 3
+                k.div[j * s + i] -= k.dye[d] * f.swell * 9.0 * hx * hx
+            }
+        }
+    }
+    if !(f.edges is .Open) { k.balance() }
+    for p in mut k.p { p *= f.memory }
+    let rim: f32 = if f.edges is .Open { 0.0 } else { 1.0 }
+    for pass in 0..f.passes {
+        // The last pass settles without over-relaxing, which leaves less checkerboard behind.
+        let push: f32 = if pass + 1 == f.passes { 1.0 } else { 1.7 }
+        for colour in 0..2 {
+            frame(mut k.p, nx, ny, f.edges, rim, rim)
+            if k.walled { relax_walled(mut k.p, k.div, k.wall, nx, ny, push, colour) } else { relax(mut k.p, k.div, nx, ny, push, colour) }
+        }
+    }
+    frame(mut k.p, nx, ny, f.edges, rim, rim)
+    let g = 0.5 / hx
+    for j in 1..ny + 1 {
+        for at in j * s + 1..j * s + nx + 1 {
+            if k.walled {
+                let here = k.p[at]
+                let l = if k.wall[at - 1] > 0.5 { here } else { k.p[at - 1] }
+                let r = if k.wall[at + 1] > 0.5 { here } else { k.p[at + 1] }
+                let t = if k.wall[at - s] > 0.5 { here } else { k.p[at - s] }
+                let b = if k.wall[at + s] > 0.5 { here } else { k.p[at + s] }
+                k.u[at] -= (r - l) * g
+                k.v[at] -= (b - t) * g
+            } else {
+                k.u[at] -= (k.p[at + 1] - k.p[at - 1]) * g
+                k.v[at] -= (k.p[at + s] - k.p[at - s]) * g
+            }
+        }
+    }
+    k.stop_at_walls()
+    k.frame_velocity(f.edges)
+}
+
+/// Moves velocity along itself.
+@overflow(wrap)
+priv fn Ink.carry_velocity(mut k: Ink, dt: f32, edges: Edges) {
+    let (nx, ny, s) = (k.nx, k.ny, k.nx + 2)
+    std.mem.swap(mut k.u, mut k.u0)
+    std.mem.swap(mut k.v, mut k.v0)
+    if edges is .Open {
+        // Air drawn in from outside arrives still. If it kept the rim's speed, any inflow would
+        // feed itself into a gale.
+        frame(mut k.u0, nx, ny, edges, 0.0, 0.0)
+        frame(mut k.v0, nx, ny, edges, 0.0, 0.0)
+    }
+    let (sx, sy) = (dt * nx.to_f32() / k.box.width, dt * ny.to_f32() / k.box.height)
+    let (wide, tall) = (nx.to_f32(), ny.to_f32())
+    for j in 1..ny + 1 {
+        for i in 1..nx + 1 {
+            let at = j * s + i
+            let x = confine(i.to_f32() - k.u0[at] * sx, wide, edges)
+            let y = confine(j.to_f32() - k.v0[at] * sy, tall, edges)
+            k.u[at] = tap(k.u0, s, x, y)
+            k.v[at] = tap(k.v0, s, x, y)
+        }
+    }
+    k.stop_at_walls()
+    k.frame_velocity(edges)
+}
+
+/// Packs velocity, curl and pressure into `flow`, border included.
+@overflow(wrap)
+priv fn Ink.publish(mut k: Ink) {
+    for at in 0..k.u.len() {
+        k.flow[at * 4] = k.u[at]
+        k.flow[at * 4 + 1] = k.v[at]
+        k.flow[at * 4 + 2] = k.curl[at]
+        k.flow[at * 4 + 3] = k.p[at]
+    }
+}
+
+/// Moves colour and heat along the flow. With `sharpness` above 0 a second pass measures how much
+/// detail the first one blurred away and puts that share back (MacCormack), kept within the
+/// colours it came from so it can't ring.
+@overflow(wrap)
+priv fn Ink.carry_dye(mut k: Ink, f: Flow) {
+    let (w, h) = (k.dye_width(), k.dye_height())
+    let s = w + 2
+    let fs = k.nx + 2
+    let (wide, tall) = (w.to_f32(), h.to_f32())
+    let (sx, sy) = (f.dt * wide / k.box.width, f.dt * tall / k.box.height)
+    let per = 1.0 / k.fine.to_f32()
+    let (ink_left, heat_left) = (keep(f.fade, f.dt), keep(f.cooling, f.dt))
+    let left = std.simd.f32x4.from_array([ink_left, ink_left, ink_left, heat_left])
+    frame_dye(mut k.dye, w, h, f.edges)
+    for j in 1..h + 1 {
+        let fy = (j.to_f32() - 0.5) * per + 0.5
+        for i in 1..w + 1 {
+            let at = j * s + i
+            let vel = tap4(k.flow, fs, (i.to_f32() - 0.5) * per + 0.5, fy)
+            let (dx, dy) = (vel.lane(0) * sx, vel.lane(1) * sy)
+            k.trace[at * 2] = dx
+            k.trace[at * 2 + 1] = dy
+            let x = confine(i.to_f32() - dx, wide, f.edges)
+            let y = confine(j.to_f32() - dy, tall, f.edges)
+            tap4(k.dye, s, x, y).store_slice(mut k.dye1, at * 4)
+        }
+    }
+    if f.sharpness > 0.0 {
+        frame_dye(mut k.dye1, w, h, f.edges)
+        let gain = std.simd.f32x4.splat(0.5 * f.sharpness)
+        for j in 1..h + 1 {
+            for i in 1..w + 1 {
+                let at = j * s + i
+                let (dx, dy) = (k.trace[at * 2], k.trace[at * 2 + 1])
+                let ahead = tap4(k.dye1, s, confine(i.to_f32() + dx, wide, f.edges), confine(j.to_f32() + dy, tall, f.edges))
+                let lost = std.simd.f32x4.load_slice(k.dye, at * 4) - ahead
+                let guess = std.simd.f32x4.load_slice(k.dye1, at * 4) + lost * gain
+                let (x, y) = (confine(i.to_f32() - dx, wide, f.edges), confine(j.to_f32() - dy, tall, f.edges))
+                let c = (y.to_u64() * s + x.to_u64()) * 4
+                let p = std.simd.f32x4.load_slice(k.dye, c)
+                let q = std.simd.f32x4.load_slice(k.dye, c + 4)
+                let r = std.simd.f32x4.load_slice(k.dye, c + s * 4)
+                let t = std.simd.f32x4.load_slice(k.dye, c + s * 4 + 4)
+                let low = std.simd.f32x4.min(std.simd.f32x4.min(p, q), std.simd.f32x4.min(r, t))
+                let high = std.simd.f32x4.max(std.simd.f32x4.max(p, q), std.simd.f32x4.max(r, t))
+                let kept = std.simd.f32x4.min(std.simd.f32x4.max(guess, low), high)
+                (kept * left).store_slice(mut k.dye2, at * 4)
+            }
+        }
+        std.mem.swap(mut k.dye, mut k.dye2)
+    } else {
+        for at in 0..s * (h + 2) { (std.simd.f32x4.load_slice(k.dye1, at * 4) * left).store_slice(mut k.dye1, at * 4) }
+        std.mem.swap(mut k.dye, mut k.dye1)
+    }
+    if f.spread > 0.0 { k.bleed(f) }
+    if k.walled { k.clear_walls() }
+}
+
+/// Explicit diffusion of colour, capped where one pass would turn unstable.
+@overflow(wrap)
+priv fn Ink.bleed(mut k: Ink, f: Flow) {
+    let (w, h) = (k.dye_width(), k.dye_height())
+    let s = w + 2
+    let cell = k.box.width / w.to_f32()
+    let share = std.simd.f32x4.splat((f.spread * f.spread * 0.01 * f.dt / (cell * cell)).min(0.24))
+    let four = std.simd.f32x4.splat(4.0)
+    frame_dye(mut k.dye, w, h, f.edges)
+    for j in 1..h + 1 {
+        for i in 1..w + 1 {
+            let at = (j * s + i) * 4
+            let here = std.simd.f32x4.load_slice(k.dye, at)
+            let around = std.simd.f32x4.load_slice(k.dye, at - 4) + std.simd.f32x4.load_slice(k.dye, at + 4)
+                + std.simd.f32x4.load_slice(k.dye, at - s * 4) + std.simd.f32x4.load_slice(k.dye, at + s * 4)
+            (here + (around - here * four) * share).store_slice(mut k.dye1, at)
+        }
+    }
+    std.mem.swap(mut k.dye, mut k.dye1)
+}
+
+priv fn Ink.clear_walls(mut k: Ink) {
+    let (w, h) = (k.dye_width(), k.dye_height())
+    let none = std.simd.f32x4.splat(0.0)
+    for j in 0..h {
+        for i in 0..w {
+            if k.wall[(j / k.fine + 1) * (k.nx + 2) + i / k.fine + 1] > 0.5 {
+                none.store_slice(mut k.dye, ((j + 1) * (w + 2) + i + 1) * 4)
+            }
+        }
+    }
+}
+
+pub fn Ink.step(mut k: Ink, f: Flow, field: Field, strokes: [Stroke], props: [Prop]) {
+    k.push(f, field)
+    if f.viscosity > 0.0 {
+        let cell = k.box.width / k.nx.to_f32()
+        let amount = f.viscosity * f.viscosity * 0.12 * f.dt / (cell * cell)
+        std.mem.swap(mut k.u, mut k.u0)
+        std.mem.swap(mut k.v, mut k.v0)
+        std.slice.copy_from(mut k.u.view_of_mut(), k.u0)
+        std.slice.copy_from(mut k.v.view_of_mut(), k.v0)
+        for _ in 0..8 {
+            thicken(mut k.u, k.u0, k.nx, k.ny, amount)
+            thicken(mut k.v, k.v0, k.nx, k.ny, amount)
+            k.frame_velocity(f.edges)
+        }
+    }
+    k.project(f, strokes, props)
+    k.publish()
+    k.carry_dye(f)
+    k.carry_velocity(f.dt, f.edges)
+}
+
+/// Drops colour, heat and motion. Walls stay unless `walls` is set.
+pub fn Ink.clear(mut k: Ink, walls: bool) {
+    let (nx, ny, fine, box) = (k.nx, k.ny, k.fine, k.box)
+    let wall = std.mem.take(mut k.wall)
+    let walled = k.walled && !walls
+    k.nx = 0
+    k.fit(box, nx.to_f32() / box.width, fine)
+    if walled && k.ny == ny {
+        k.wall = wall
+        k.walled = true
+    }
+}
+
+/// The cell holding a world point, in the bordered flow grid.
+@inline
+@overflow(wrap)
+pub fn Ink.cell(k: Ink, x: f32, y: f32) -> u64 {
+    let i = std.num.min((x * k.nx.to_f32() / k.box.width).to_u64(), k.nx - 1)
+    let j = std.num.min((y * k.ny.to_f32() / k.box.height).to_u64(), k.ny - 1)
+    (j + 1) * (k.nx + 2) + i + 1
+}
+
+/// The flow's velocity at a world point.
+@inline
+pub fn Ink.velocity(k: Ink, x: f32, y: f32) -> Vec2 {
+    let gx = (x * k.nx.to_f32() / k.box.width + 0.5).clamp(0.5, k.nx.to_f32() + 0.499)
+    let gy = (y * k.ny.to_f32() / k.box.height + 0.5).clamp(0.5, k.ny.to_f32() + 0.499)
+    let v = tap4(k.flow, k.nx + 2, gx, gy)
+    Vec2 { x: v.lane(0), y: v.lane(1) }
+}
+
+/// Drags the cell under a moving particle towards the particle's velocity.
+@inline
+pub fn Ink.nudge(mut k: Ink, x: f32, y: f32, v: Vec2, share: f32) {
+    let at = k.cell(x, y)
+    k.u[at] += (v.x - k.u[at]) * share
+    k.v[at] += (v.y - k.v[at]) * share
+}
+
+/// Tints the colour cell under a particle.
+@inline
+@overflow(wrap)
+pub fn Ink.dab(mut k: Ink, x: f32, y: f32, colour: [f32; 3], share: f32) {
+    let (w, h) = (k.dye_width(), k.dye_height())
+    let i = std.num.min((x * w.to_f32() / k.box.width).to_u64(), w - 1)
+    let j = std.num.min((y * h.to_f32() / k.box.height).to_u64(), h - 1)
+    let at = ((j + 1) * (w + 2) + i + 1) * 4
+    for c in 0..3 { k.dye[at + c] += (colour[c] - k.dye[at + c]) * share }
+}
+
+/// How far a point is inside a drawn wall, smoothed so its slope points the way out.
+pub fn Ink.wall_at(k: Ink, x: f32, y: f32) -> f32 {
+    let gx = (x * k.nx.to_f32() / k.box.width + 0.5).clamp(0.5, k.nx.to_f32() + 0.499)
+    let gy = (y * k.ny.to_f32() / k.box.height + 0.5).clamp(0.5, k.ny.to_f32() + 0.499)
+    tap(k.wall, k.nx + 2, gx, gy)
+}
+
+/// The unit direction out of a drawn wall at a point, or zero deep inside one.
+pub fn Ink.way_out(k: Ink, x: f32, y: f32) -> Vec2 {
+    let e = k.box.width / k.nx.to_f32()
+    let gx = k.wall_at(x - e, y) - k.wall_at(x + e, y)
+    let gy = k.wall_at(x, y - e) - k.wall_at(x, y + e)
+    let n = (gx * gx + gy * gy).sqrt()
+    if n < 0.0001 { Vec2 {} } else { Vec2 { x: gx / n, y: gy / n } }
+}

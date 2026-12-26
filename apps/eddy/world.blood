@@ -1,0 +1,400 @@
+/// The whole simulation: knob values, the hands touching it, and the three layers.
+namespace eddy
+
+/// One touching finger. Positions are world units; the step after a move turns the distance
+/// covered into a stroke.
+@derive(Copy)
+pub struct Finger {
+    pub id: u32
+    pub at: Vec2
+    pub last: Vec2
+    pub velocity: Vec2 = Vec2 {}
+    pub lifted: bool = false
+}
+
+pub struct World {
+    pub box: Extent
+    /// What the person set.
+    pub base: Vec<f32>
+    /// `base` after waves, recomputed every step.
+    pub live: Vec<f32>
+    pub motion: Vec<Motion>
+    pub locked: Vec<bool>
+    pub props: Vec<Prop> = []
+    pub tool: Tool = .Push
+    pub ink: Ink = Ink {}
+    pub sparks: Sparks = Sparks {}
+    pub liquid: Liquid = Liquid {}
+    pub ramp: Vec<f32> = []
+    /// Goes up when `ramp` changes, so the host only uploads it then.
+    pub ramp_version: u32 = 0
+    /// 0 runs at the chosen quality; 1 is as light as the governor may go.
+    pub ease: f32 = 0.0
+    pub time: f64 = 0.0
+    priv field: Field = Field {}
+    priv fingers: Vec<Finger> = []
+    priv strokes: Vec<Stroke> = []
+    priv ramp_stops: [u32; 5] = [0, 0, 0, 0, 0]
+    priv dice: Dice = Dice { state: 1 }
+    priv tilt: Option<Vec2> = .None
+    priv sound: f32 = 0.0
+    /// The liquid amount last poured in, so moving the knob pours or drains the difference.
+    priv poured: u64 = 0
+}
+
+/// A world for a screen `width` by `height` in any unit; only the shape matters.
+pub fn World.open(width: f32, height: f32) -> World {
+    let w = World {
+        box: extent_of(width, height),
+        base: [s.start for s in KNOBS],
+        live: [s.start for s in KNOBS],
+        motion: Vec.filled<Motion>(KNOB_COUNT, Motion {}),
+        locked: Vec.filled<bool>(KNOB_COUNT, false),
+        dice: Dice.seeded(2026),
+    }
+    w.settle(0.0)
+    w
+}
+
+priv fn extent_of(width: f32, height: f32) -> Extent {
+    let (w, h) = (width.max(1.0), height.max(1.0))
+    let narrow = w.min(h)
+    Extent { width: (w / narrow).min(4.0), height: (h / narrow).min(4.0) }
+}
+
+/// Fits the world to a new screen shape. Ink is resampled and everything loose is scaled along.
+pub fn World.resize(mut w: World, width: f32, height: f32) {
+    let box = extent_of(width, height)
+    let old = w.box
+    if (box.width - old.width).abs() < 0.001 && (box.height - old.height).abs() < 0.001 { return }
+    let (kx, ky) = (box.width / old.width, box.height / old.height)
+    w.box = box
+    for x in mut w.sparks.x { x *= kx }
+    for y in mut w.sparks.y { y *= ky }
+    for x in mut w.sparks.home_x { x *= kx }
+    for y in mut w.sparks.home_y { y *= ky }
+    for x in mut w.liquid.x { x *= kx }
+    for y in mut w.liquid.y { y *= ky }
+    for p in mut w.props {
+        p.x *= kx
+        p.y *= ky
+    }
+    w.fingers.clear()
+    w.settle(0.0)
+}
+
+@inline
+pub fn World.dial(w: World, knob: Knob) -> f32 { w.live[std.arena.Ordinal.index(knob)] }
+
+@inline
+pub fn World.is_on(w: World, knob: Knob) -> bool { w.dial(knob) >= 0.5 }
+
+pub fn World.set(mut w: World, knob: u64, value: f32) {
+    if knob < KNOB_COUNT { w.base[knob] = KNOBS[knob].fit(value) }
+}
+
+pub fn World.set_motion(mut w: World, knob: u64, m: Motion) {
+    if knob >= KNOB_COUNT || !KNOBS[knob].moves() { return }
+    let sane = m.depth.is_finite() && m.rate.is_finite() && m.phase.is_finite()
+    w.motion[knob] = if sane { Motion { wave: m.wave, depth: m.depth.clamp(0.0, 1.0), rate: m.rate.clamp(0.0, 20.0), phase: m.phase.clamp(0.0, 1.0) } } else { Motion {} }
+}
+
+/// A finger went down or moved. Coordinates are shares of the screen.
+pub fn World.touch(mut w: World, id: u32, x: f32, y: f32) {
+    let at = Vec2 { x: x.clamp(0.0, 1.0) * w.box.width, y: y.clamp(0.0, 1.0) * w.box.height }
+    for f in mut w.fingers {
+        if f.id == id && !f.lifted {
+            f.at = at
+            return
+        }
+    }
+    if w.fingers.len() < 10 { w.fingers.push(Finger { id, at, last: at }) }
+}
+
+/// A finger left. It still counts for one more step, so a quick tap is never missed.
+pub fn World.lift(mut w: World, id: u32) {
+    for f in mut w.fingers {
+        if f.id == id { f.lifted = true }
+    }
+}
+
+/// Which way is down according to the phone, with 1 being full gravity in the screen's plane.
+pub fn World.lean(mut w: World, x: f32, y: f32) {
+    w.tilt = if x.is_finite() && y.is_finite() { .Some(Vec2 { x: x.clamp(-2.0, 2.0), y: y.clamp(-2.0, 2.0) }) } else { .None }
+}
+
+/// The microphone level, in `0..=1`.
+pub fn World.hear(mut w: World, level: f32) { w.sound = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 } }
+
+/// Empties the world and starts the supply again. Drawn walls go only when `walls` is set.
+pub fn World.clear(mut w: World, walls: bool) {
+    w.ink.clear(walls)
+    w.sparks.restart()
+    w.liquid.fill(0, w.liquid_rules(0.0), w.box, mut w.dice)
+    w.poured = 0
+}
+
+/// Takes prop `index` out of the world, if there is one.
+pub fn World.forget(mut w: World, index: u64) {
+    w.props = [w.props[i] for i in 0..w.props.len() if i != index]
+}
+
+/// The palette place a stroke paints with.
+priv fn World.finger_tone(w: World, f: Finger) -> f32 {
+    match std.arena.Ordinal.of<TouchTone>(w.dial(.TouchColour).to_u64()) {
+        .Cycle => there_and_back((w.time * w.dial(.ColourPace).to_f64()).to_f32() + f.id.to_f32() * 0.37),
+        .Each => 0.3 + 0.7 * (f.id.to_f32() * 0.618 + 0.35).fract(),
+        .Direction => there_and_back(f.velocity.y.atan2(f.velocity.x) / TAU + 0.5),
+        .Fixed => w.dial(.TouchHue),
+    }
+}
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum TouchTone { Cycle, Each, Direction, Fixed }
+
+/// Walks up and down the bright part of a palette without jumping at the ends.
+priv fn there_and_back(turns: f32) -> f32 {
+    let t = turns.rem_euclid(1.0)
+    0.3 + 0.7 * (1.0 - (2.0 * t - 1.0).abs())
+}
+
+/// Adds a stroke and its symmetric copies.
+priv fn World.press(mut w: World, s: Stroke) {
+    let copies = w.dial(.Symmetry).to_u64()
+    let mirror = w.is_on(.Mirror)
+    let (mx, my) = (w.box.width * 0.5, w.box.height * 0.5)
+    for n in 0..copies {
+        if n == 0 {
+            w.strokes.push(s)
+            continue
+        }
+        let flip: f32 = if mirror && n % 2 == 1 { -1.0 } else { 1.0 }
+        let turn = if flip < 0.0 { n - 1 } else { n }
+        let (sin, cos) = (turn.to_f32() / copies.to_f32() * TAU).sin_cos()
+        let from = Vec2 { x: (s.from.x - mx) * flip, y: s.from.y - my }.spun(sin, cos)
+        let to = Vec2 { x: (s.to.x - mx) * flip, y: s.to.y - my }.spun(sin, cos)
+        w.strokes.push(Stroke {
+            from: Vec2 { x: mx + from.x, y: my + from.y },
+            to: Vec2 { x: mx + to.x, y: my + to.y },
+            velocity: Vec2 { x: s.velocity.x * flip, y: s.velocity.y }.spun(sin, cos),
+            ..s
+        })
+    }
+}
+
+/// Where ghost finger `n` is after `t` seconds of wandering.
+priv fn World.ghost_at(w: World, n: u64, t: f64) -> Vec2 {
+    let k = n.to_f64()
+    let x = (t * (0.61 + k * 0.083) + k * 2.4).to_f32().sin() * 0.72 + (t * (0.23 + k * 0.051) + k * 1.1).to_f32().sin() * 0.28
+    let y = (t * (0.47 + k * 0.067) + k * 1.7 + 0.8).to_f32().sin() * 0.66 + (t * (0.31 + k * 0.043) + k * 0.6).to_f32().cos() * 0.34
+    Vec2 { x: w.box.width * (0.5 + 0.44 * x), y: w.box.height * (0.5 + 0.44 * y) }
+}
+
+/// Turns fingers, ghost fingers and fountains into this step's strokes.
+priv fn World.gather_strokes(mut w: World, dt: f32) {
+    w.strokes.clear()
+    let radius = w.dial(.TouchSize)
+    for i in 0..w.fingers.len() {
+        let f = w.fingers[i]
+        let raw = Vec2 { x: (f.at.x - f.last.x) / dt, y: (f.at.y - f.last.y) / dt }
+        // Touches arrive unevenly, so smooth the speed over a few frames.
+        f.velocity = Vec2 { x: f.velocity.x * 0.45 + raw.x * 0.55, y: f.velocity.y * 0.45 + raw.y * 0.55 }
+        let tone = w.finger_tone(f)
+        let leaves: f32 = if w.tool is .Wall | .Erase { 0.0 } else { 1.0 }
+        w.press(Stroke {
+            tool: w.tool, from: f.last, to: f.at, velocity: f.velocity, radius, tone,
+            force: w.dial(.TouchForce), ink: w.dial(.TouchInk) * leaves, heat: w.dial(.TouchHeat) * leaves,
+        })
+        f.last = f.at
+        w.fingers[i] = f
+    }
+    w.fingers = [f for f in w.fingers if !f.lifted]
+    let pace = w.dial(.DrifterSpeed).to_f64()
+    for n in 0..w.dial(.Drifters).to_u64() {
+        let (from, to) = (w.ghost_at(n, (w.time - dt.to_f64()) * pace), w.ghost_at(n, w.time * pace))
+        let tone = there_and_back((w.time * w.dial(.ColourPace).to_f64()).to_f32() + n.to_f32() * 0.29)
+        w.press(Stroke {
+            tool: .Push, from, to, radius, tone,
+            velocity: Vec2 { x: (to.x - from.x) / dt * 2.2, y: (to.y - from.y) / dt * 2.2 },
+            force: w.dial(.DrifterForce) * 0.6, ink: w.dial(.DrifterInk), heat: w.dial(.TouchHeat),
+        })
+    }
+    for p in w.props {
+        if !(p.kind is .Fountain) { continue }
+        let way = heading(p.angle)
+        let at = Vec2 { x: p.x, y: p.y }
+        w.strokes.push(Stroke {
+            tool: .Push, from: at, to: Vec2 { x: p.x + way.x * p.size * 0.3, y: p.y + way.y * p.size * 0.3 },
+            velocity: Vec2 { x: way.x * p.power * 1.6, y: way.y * p.power * 1.6 },
+            radius: (p.size * 0.28).max(0.02), force: 1.0, tone: p.tone, ink: p.power.abs().min(2.0), heat: p.heat, ink_only: true,
+        })
+    }
+}
+
+/// A whole number of things to emit this step for a rate per second, right on average.
+priv fn World.share_of(mut w: World, rate: f32, dt: f32) -> u64 { (rate * dt + w.dice.roll()).to_u64() }
+
+/// Fountains and the Pour tool add sparks and liquid.
+priv fn World.emit(mut w: World, dt: f32) {
+    let (sparky, wet) = (w.is_on(.SparksOn), w.is_on(.LiquidOn))
+    if !sparky && !wet { return }
+    let life = w.dial(.SparkLife)
+    for i in 0..w.props.len() {
+        let p = w.props[i]
+        if !(p.kind is .Fountain) || p.power == 0.0 { continue }
+        let speed = p.power.abs()
+        if sparky {
+            for _ in 0..w.share_of(900.0 * speed.min(4.0), dt) {
+                let way = heading(p.angle + w.dice.swing() * p.spread * 180.0)
+                let v = speed * (0.7 + w.dice.roll() * 0.6)
+                let at = Vec2 { x: p.x + w.dice.swing() * 0.01, y: p.y + w.dice.swing() * 0.01 }
+                w.sparks.throw(at, Vec2 { x: way.x * v, y: way.y * v }, life * (0.5 + w.dice.roll()))
+            }
+        }
+        if wet {
+            for _ in 0..w.share_of(150.0 * speed.min(3.0), dt) {
+                let way = heading(p.angle + w.dice.swing() * p.spread * 60.0)
+                let at = Vec2 { x: p.x + w.dice.swing() * p.size * 0.12, y: p.y + w.dice.swing() * p.size * 0.12 }
+                // At the limit a fountain works like a pump: it lifts a drop from the pool.
+                if w.liquid.len() >= std.num.max(w.dial(.LiquidCount).to_u64(), 200) {
+                    let n = (w.dice.roll() * w.liquid.len().to_f32()).to_u64()
+                    w.liquid.remove(std.num.min(n, w.liquid.len() - 1))
+                }
+                w.liquid.add(at, Vec2 { x: way.x * speed * 1.3, y: way.y * speed * 1.3 }, p.tone)
+            }
+        }
+    }
+    for i in 0..w.strokes.len() {
+        let s = w.strokes[i]
+        if !(s.tool is .Pour) { continue }
+        if sparky {
+            for _ in 0..w.share_of(1400.0 * w.dial(.TouchSparks), dt) {
+                let (sin, cos) = (w.dice.roll() * TAU).sin_cos()
+                let d = w.dice.roll().sqrt() * s.radius * 0.6
+                let v = w.dial(.SparkLaunch) + 0.15 * w.dice.roll()
+                w.sparks.throw(
+                    Vec2 { x: s.to.x + cos * d, y: s.to.y + sin * d },
+                    Vec2 { x: s.velocity.x * 0.5 + cos * v, y: s.velocity.y * 0.5 + sin * v },
+                    life * (0.5 + w.dice.roll()),
+                )
+            }
+        }
+        if wet {
+            for _ in 0..w.share_of(320.0 * w.dial(.TouchLiquid), dt) {
+                let (sin, cos) = (w.dice.roll() * TAU).sin_cos()
+                let d = w.dice.roll().sqrt() * s.radius * 0.7
+                w.liquid.add(Vec2 { x: s.to.x + cos * d, y: s.to.y + sin * d }, Vec2 { x: s.velocity.x * 0.4, y: s.velocity.y * 0.4 }, s.tone)
+            }
+        }
+    }
+}
+
+priv fn World.edges(w: World) -> Edges { std.arena.Ordinal.of(w.dial(.Edges).to_u64()) }
+
+/// Gravity in world units per second squared, from the phone when it leans and is allowed to.
+priv fn World.down(w: World) -> Vec2 {
+    let way = if w.is_on(.Tilt) && w.tilt is .Some(t) { t } else { heading(w.dial(.GravityAngle)) }
+    let g = w.dial(.Gravity) * GRAVITY_UNIT
+    Vec2 { x: way.x * g, y: way.y * g }
+}
+
+priv fn World.liquid_rules(w: World, dt: f32) -> LiquidRules {
+    let (g, k) = (w.down(), w.dial(.LiquidWeight))
+    let steps = std.num.max((w.dial(.LiquidSteps) - w.ease * 1.5).round().to_u64(), 1)
+    LiquidRules {
+        dt, steps, edges: w.edges(), size: w.dial(.LiquidSize), packing: w.dial(.LiquidPacking),
+        stiffness: w.dial(.LiquidStiffness), near: w.dial(.LiquidNear), cling: w.dial(.LiquidCling),
+        thickness: w.dial(.LiquidThickness), damping: w.dial(.LiquidDamping), gravity: Vec2 { x: g.x * k, y: g.y * k },
+        bounce: w.dial(.LiquidBounce), grip: w.dial(.LiquidGrip), field: w.dial(.LiquidField),
+        carry: w.dial(.LiquidCarry), stir: w.dial(.LiquidStir), ink: w.dial(.LiquidInk),
+    }
+}
+
+priv fn World.spark_rules(w: World, dt: f32) -> SparkRules {
+    let (g, k) = (w.down(), w.dial(.SparkWeight))
+    SparkRules {
+        dt, edges: w.edges(), birth: std.arena.Ordinal.of(w.dial(.SparkSpawn).to_u64()), area: w.dial(.SparkSpread),
+        life: w.dial(.SparkLife), forever: w.is_on(.SparkForever), launch: w.dial(.SparkLaunch),
+        gravity: Vec2 { x: g.x * k, y: g.y * k }, drag: w.dial(.SparkDrag), carry: w.dial(.SparkCarry),
+        field: w.dial(.SparkField), home: w.dial(.SparkHome), jitter: w.dial(.SparkJitter),
+        bounce: w.dial(.SparkBounce), limit: w.dial(.SparkLimit), stir: w.dial(.SparkStir), ink: w.dial(.SparkInk),
+    }
+}
+
+/// The most colour cells the ink may have, whatever the quality knobs ask for.
+priv const INK_CELLS: f32 = 640000.0
+
+/// Works out live knob values and sizes everything to match. Safe while paused.
+priv fn World.settle(mut w: World, dt: f32) {
+    for i in 0..KNOB_COUNT {
+        let m = w.motion[i]
+        w.live[i] = if m.wave is .Off { w.base[i] } else {
+            let s = KNOBS[i]
+            let turns = (w.time * m.rate.to_f64()).rem_euclid(4096.0).to_f32()
+            s.fit(w.base[i] + m.height(turns, w.sound) * m.depth * (s.high - s.low) * 0.5)
+        }
+    }
+    let own = [w.dial(.Stop1).to_u32(), w.dial(.Stop2).to_u32(), w.dial(.Stop3).to_u32(), w.dial(.Stop4).to_u32(), w.dial(.Stop5).to_u32()]
+    let stops = palette_stops(w.dial(.Palette).to_u64(), own)
+    if w.ramp.is_empty() || !std.slice.eq(stops, w.ramp_stops) {
+        fill_ramp(mut w.ramp, stops)
+        w.ramp_stops = stops
+        w.ramp_version = w.ramp_version.wrapping_add(1)
+    }
+    // The governor moves in quarters, so the grid isn't rebuilt every frame.
+    let ease = (w.ease * 4.0).floor() * 0.25
+    let detail = w.dial(.InkDetail) * (1.0 - 0.4 * ease)
+    let fine = std.num.max((w.dial(.InkFine) - ease * 1.5).round().to_u64(), 1)
+    let area = detail * detail * w.box.width * w.box.height
+    while fine > 1 && area * (fine * fine).to_f32() > INK_CELLS { fine -= 1 }
+    w.ink.fit(w.box, detail, fine)
+    w.field.fit(w.box)
+    let sparks = if w.is_on(.SparksOn) { (w.dial(.SparkCount) * (1.0 - 0.5 * ease)).to_u64() } else { 0 }
+    w.sparks.fit(sparks, w.spark_rules(dt), w.box, mut w.dice)
+    let drops = if w.is_on(.LiquidOn) { w.dial(.LiquidCount).to_u64() } else { 0 }
+    if drops != w.poured {
+        w.liquid.fill(drops, w.liquid_rules(dt), w.box, mut w.dice)
+        w.poured = drops
+    }
+}
+
+/// Moves the world on by `seconds` of real time. Long gaps are cut short rather than caught up.
+pub fn World.step(mut w: World, seconds: f32) {
+    let real = if seconds.is_finite() { seconds.clamp(0.0, 0.04) } else { 0.0 }
+    let dt = real * w.dial(.Speed)
+    w.time += dt.to_f64()
+    w.settle(dt)
+    if dt < 0.00001 { return }
+    let time = w.time.rem_euclid(36000.0).to_f32()
+    w.field.bake(Weather {
+        time, wind: w.dial(.Wind), wind_angle: w.dial(.WindAngle), gusts: w.dial(.Gusts), turbulence: w.dial(.Turbulence),
+        scale: w.dial(.TurbulenceScale), pace: w.dial(.TurbulenceSpeed), layers: w.dial(.TurbulenceLayers).to_u64(),
+        spin: w.dial(.Spin), pull: w.dial(.CentrePull),
+    }, w.props, w.box)
+    w.gather_strokes(dt)
+    w.emit(dt)
+    let inky = w.is_on(.InkOn)
+    // Walls are drawn into the ink's grid even while the ink itself is off.
+    if inky || w.strokes.any({ s => s.tool is .Wall | .Erase }) { w.ink.brush(w.strokes, w.ramp, dt) }
+    if inky {
+        let passes = std.num.max((w.dial(.Precision) * (1.0 - 0.45 * w.ease)).to_u64(), 2)
+        w.ink.step(Flow {
+            dt, edges: w.edges(), fade: w.dial(.InkFade), drag: w.dial(.InkDrag), swirl: w.dial(.InkSwirl),
+            viscosity: w.dial(.InkViscosity), spread: w.dial(.InkSpread), sharpness: w.dial(.InkSharpness),
+            field: w.dial(.InkField), lift: w.dial(.HeatLift), cooling: w.dial(.HeatCooling), swell: w.dial(.HeatSwell),
+            weight: w.dial(.InkWeight), memory: w.dial(.PressureMemory), passes, gravity: w.down(),
+        }, w.field, w.strokes, w.props)
+    }
+    if w.sparks.len() > 0 {
+        let swarm: Option<SwarmRules> = if w.is_on(.SwarmOn) {
+            .Some(SwarmRules {
+                sight: w.dial(.SwarmRange), space: w.dial(.SwarmSpace), flock: w.dial(.SwarmFlock), gather: w.dial(.SwarmGather),
+                rules: w.dial(.SwarmRules), kinds: w.dial(.SwarmKinds).to_u64(), seed: w.dial(.SwarmSeed).to_u32(),
+                core: w.dial(.SwarmCore), limit: w.dial(.SwarmLimit).to_u64(),
+            })
+        } else { .None }
+        w.sparks.step(w.spark_rules(dt), swarm, w.field, w.strokes, mut w.ink, inky, w.ramp, w.box, mut w.dice)
+    }
+    w.liquid.step(w.liquid_rules(dt), w.field, w.strokes, mut w.ink, inky, w.ramp, w.box)
+}

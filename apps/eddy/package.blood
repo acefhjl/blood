@@ -1,0 +1,8 @@
+/// `eddy`: a tweakable particle and fluid playground, compiled to freestanding wasm32 for phones.
+Package {
+    name: "eddy"
+    src: "."
+    entry: "eddy.main"
+    deps: [Dep { name: "noise" }]
+    ffi: Ffi { symbols: ["eddy_*"] }
+}

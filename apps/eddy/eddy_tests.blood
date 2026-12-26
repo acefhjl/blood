@@ -1,0 +1,300 @@
+namespace eddy
+
+priv fn world_from(code: str) -> World {
+    let w = World.open(390.0, 844.0)
+    assert(w.read_code(code, false))
+    w
+}
+
+priv fn play(mut w: World, frames: u64) {
+    for _ in 0..frames { w.step(1.0 / 60.0) }
+}
+
+priv fn fastest(k: Ink) -> f32 {
+    let top: f32 = 0.0
+    for i in 0..k.u.len() {
+        if !k.u[i].is_finite() || !k.v[i].is_finite() { return f32.INFINITY }
+        top = top.max(k.u[i].abs()).max(k.v[i].abs())
+    }
+    top
+}
+
+test "every row of the knob table sits at its own knob's place" {
+    for i in 0..KNOB_COUNT { std.r#test.assert_msg(std.arena.Ordinal.index(KNOBS[i].knob) == i, KNOBS[i].key) }
+}
+
+test "knob keys are unique, starts are in range and lists name every choice" {
+    for i in 0..KNOB_COUNT {
+        let s = KNOBS[i]
+        std.r#test.assert_msg(knob_named(s.key) == .Some(i), s.key)
+        std.r#test.assert_msg(s.low < s.high && s.start >= s.low && s.start <= s.high, s.key)
+        std.r#test.assert_msg(s.fit(s.start) == s.start, s.key)
+        if s.kind is .List { std.r#test.assert_msg(s.options.split(",").len() == s.high.to_u64() + 1, s.key) }
+    }
+}
+
+test "table text can go into JSON without escaping" {
+    for s in KNOBS {
+        for text in [s.key.clone(), s.section.clone(), s.label.clone(), s.options.clone(), s.help.clone()] {
+            std.r#test.assert_msg(!text.contains("\"") && !text.contains("\\") && !text.contains("\n"), s.key)
+        }
+    }
+    for p in PRESETS { std.r#test.assert_msg(!p.name.contains("\"") && !p.code.contains("\""), p.name) }
+}
+
+test "the schema is valid JSON" {
+    let doc = std.json.decode_value_bytes(schema_json(), 8) catch { _ => return std.r#test.assert_msg(false, "schema does not parse") }
+    let last = doc.get("knobs")?.at(KNOB_COUNT - 1)?.get("key")?
+    assert(last is .Str { value } && value == KNOBS[KNOB_COUNT - 1].key)
+}
+
+test "a value from outside is fitted to the knob's range" {
+    let w = World.open(100.0, 100.0)
+    let gravity = std.arena.Ordinal.index(Knob.Gravity)
+    w.set(gravity, 99.0)
+    assert(w.base[gravity] == KNOBS[gravity].high)
+    w.set(gravity, 0.0 / 0.0)
+    assert(w.base[gravity] == KNOBS[gravity].start)
+    w.set(9999, 1.0)
+}
+
+test "every preset uses only words the app knows, inside their ranges" {
+    for p in PRESETS {
+        let words = p.code.split(" ")
+        for word in words[1..] {
+            if word.starts_with("@") { continue }
+            let eq = word.find("=")?
+            let knob = knob_named(word[..eq])
+            std.r#test.assert_msg(knob.is_some(), "${p.name}: $word")
+            let want = std.num.parse_f64(word[eq + 1..])?
+            let s = KNOBS[knob ?? 0]
+            std.r#test.assert_msg(want >= s.low.to_f64() && want <= s.high.to_f64(), "${p.name}: $word")
+        }
+        let props = [1u8 for word in words if word.starts_with("@")].len()
+        std.r#test.assert_msg(world_from(p.code).props.len() == props, p.name)
+    }
+}
+
+test "a code read back writes the same code" {
+    for p in PRESETS {
+        let once = world_from(p.code).write_code().to_str()?
+        let twice = world_from(once).write_code().to_str()?
+        std.r#test.assert_msg(once == twice, p.name)
+    }
+    let moving = "eddy1 gravity=1.5~sine,0.5,0.25,0.125 glow=2"
+    std.r#test.assert_eq_str("moving", world_from(moving).write_code().to_str()?, moving)
+}
+
+test "a damaged code is refused or cleaned, never half trusted" {
+    let w = World.open(390.0, 844.0)
+    assert(!w.read_code("", false))
+    assert(!w.read_code("gravity=2", false))
+    assert(w.read_code("eddy1 gravity=-4 glow=nan bogus=2 =3 wind= edges=9 @comet,1 @whirl,0.5", false))
+    assert(w.base[std.arena.Ordinal.index(Knob.Gravity)] == 0.0)
+    assert(w.base[std.arena.Ordinal.index(Knob.Glow)] == KNOBS[std.arena.Ordinal.index(Knob.Glow)].start)
+    assert(w.base[std.arena.Ordinal.index(Knob.Edges)] == 2.0)
+    assert(w.props.is_empty())
+}
+
+test "a locked knob holds through codes and surprises" {
+    let w = World.open(390.0, 844.0)
+    let swirl = std.arena.Ordinal.index(Knob.InkSwirl)
+    w.set(swirl, 3.0)
+    w.locked[swirl] = true
+    assert(w.read_code("eddy1 ink_swirl=1", false))
+    for seed in 0..20 { w.shake(seed.to_u32(), 1.0) }
+    assert(w.base[swirl] == 3.0)
+}
+
+test "surprises stay in range and leave the quality knobs alone" {
+    let w = World.open(390.0, 844.0)
+    for seed in 0..50 { w.shake(seed.to_u32(), 1.0) }
+    for i in 0..KNOB_COUNT {
+        std.r#test.assert_msg(w.base[i] >= KNOBS[i].low && w.base[i] <= KNOBS[i].high, KNOBS[i].key)
+        if KNOBS[i].group is .Quality { std.r#test.assert_msg(w.base[i] == KNOBS[i].start, KNOBS[i].key) }
+    }
+}
+
+test "a waving knob moves around the value it was given" {
+    let w = world_from("eddy1 ink_on=0 gravity=2~sine,0.5,1,0")
+    let (low, high): (f32, f32) = (9.0, -9.0)
+    for _ in 0..70 {
+        w.step(1.0 / 60.0)
+        low = low.min(w.dial(.Gravity))
+        high = high.max(w.dial(.Gravity))
+    }
+    assert(low < 1.0 && high > 3.0 && w.base[std.arena.Ordinal.index(Knob.Gravity)] == 2.0)
+}
+
+test "a wrapped world with ink stays calm instead of feeding its own seam" {
+    let w = world_from("eddy1 ink_detail=48 ink_fine=1 edges=2 drifters=4 drifter_force=1.6")
+    play(mut w, 40)
+    let top = fastest(w.ink)
+    std.r#test.assert_msg(top > 0.1 && top < 4.0, "fastest $top")
+}
+
+test "air drawn in through an open edge does not grow into a gale" {
+    let w = world_from("eddy1 ink_detail=48 ink_fine=1 edges=1 turbulence=0.5 turbulence_scale=5 heat_lift=3.2 @fountain,0.5,0.9,0.45,0.85,180,0.3,0.8,1.5")
+    play(mut w, 200)
+    let (down, cells): (f32, f32) = (0.0, 0.0)
+    for v in w.ink.v {
+        down += v
+        cells += 1.0
+    }
+    std.r#test.assert_msg(down / cells < 0.5, "mean downdraft ${down / cells}")
+}
+
+test "the solve leaves far less squeeze in the flow than it was given" {
+    let k = Ink {}
+    let box = Extent { width: 1.0, height: 1.0 }
+    k.fit(box, 32.0, 1)
+    let push = Stroke {
+        tool: .Push, from: Vec2 { x: 0.5, y: 0.5 }, to: Vec2 { x: 0.5, y: 0.5 }, velocity: Vec2 { x: 1.0, y: 0.0 },
+        radius: 0.25, force: 5.0, tone: 0.5, ink: 0.0, heat: 0.0,
+    }
+    k.brush([push], [0.0f32; 1024], 0.04)
+    let before = squeeze(k)
+    let still = Flow {
+        dt: 0.0001, edges: .Walls, fade: 0.0, drag: 0.0, swirl: 0.0, viscosity: 0.0, spread: 0.0, sharpness: 0.0, field: 0.0,
+        lift: 0.0, cooling: 0.0, swell: 0.0, weight: 0.0, memory: 0.0, passes: 60, gravity: Vec2 {},
+    }
+    let field = Field {}
+    field.fit(box)
+    k.step(still, field, [], [])
+    let after = squeeze(k)
+    std.r#test.assert_msg(before > 0.0 && after < before * 0.35, "$before to $after")
+}
+
+priv fn squeeze(k: Ink) -> f32 {
+    let s = k.nx + 2
+    let sum: f32 = 0.0
+    for j in 2..k.ny {
+        for i in 2..k.nx {
+            let at = j * s + i
+            sum += (k.u[at + 1] - k.u[at - 1] + k.v[at + s] - k.v[at - s]).abs()
+        }
+    }
+    sum
+}
+
+test "ink does not flow through a drawn wall" {
+    let w = world_from("eddy1 ink_detail=32 ink_fine=1 ink_fade=0")
+    w.tool = .Wall
+    w.touch(0, 0.0, 0.5)
+    w.step(1.0 / 60.0)
+    w.touch(0, 1.0, 0.5)
+    play(mut w, 2)
+    w.lift(0)
+    w.step(1.0 / 60.0)
+    assert(w.ink.walled && w.ink.wall_at(0.5, w.box.height * 0.5) > 0.5)
+    w.tool = .Push
+    for n in 0..40 {
+        w.touch(1, 0.5, 0.2 + n.to_f32() * 0.005)
+        w.step(1.0 / 60.0)
+    }
+    let s = w.ink.dye_width() + 2
+    let (above, below): (f32, f32) = (0.0, 0.0)
+    for j in 1..w.ink.dye_height() + 1 {
+        for i in 1..s - 1 {
+            let c = w.ink.dye[(j * s + i) * 4 + 1]
+            if j < w.ink.dye_height() / 2 { above += c } else { below += c }
+        }
+    }
+    std.r#test.assert_msg(above > 1.0 && below < above * 0.01, "$above above, $below below")
+}
+
+test "neighbour buckets find every pair a full search finds" {
+    let dice = Dice.seeded(3)
+    let box = Extent { width: 1.0, height: 2.0 }
+    let xs = [dice.roll() * box.width for _ in 0..300]
+    let ys = [dice.roll() * box.height for _ in 0..300]
+    let reach: f32 = 0.09
+    let c = Cells {}
+    c.build(xs, ys, 300, reach, box)
+    let (full, found): (u64, u64) = (0, 0)
+    for a in 0..300 {
+        for b in 0..300 {
+            if (xs[a] - xs[b]).abs() < reach && (ys[a] - ys[b]).abs() < reach { full += 1 }
+        }
+    }
+    for cy in 0..c.ny {
+        for cx in 0..c.nx {
+            for k in c.start[cy * c.nx + cx].to_u64()..c.start[cy * c.nx + cx + 1].to_u64() {
+                let a = c.order[k].to_u64()
+                for by in cy.saturating_sub(1)..std.num.min(cy + 2, c.ny) {
+                    for bx in cx.saturating_sub(1)..std.num.min(cx + 2, c.nx) {
+                        for m in c.start[by * c.nx + bx].to_u64()..c.start[by * c.nx + bx + 1].to_u64() {
+                            let b = c.order[m].to_u64()
+                            if (xs[a] - xs[b]).abs() < reach && (ys[a] - ys[b]).abs() < reach { found += 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.r#test.assert_msg(found == full && full > 300, "$found of $full")
+}
+
+test "liquid falls, settles and keeps every drop" {
+    let w = world_from("eddy1 ink_on=0 liquid_on=1 liquid_count=500 liquid_size=0.07")
+    play(mut w, 420)
+    assert(w.liquid.len() == 500)
+    let (speed, deep): (f32, u64) = (0.0, 0)
+    for i in 0..500 {
+        let (vx, vy) = (w.liquid.vx[i], w.liquid.vy[i])
+        speed += (vx * vx + vy * vy).sqrt()
+        if w.liquid.y[i] > w.box.height * 0.5 { deep += 1 }
+        assert(w.liquid.x[i] >= 0.0 && w.liquid.x[i] <= w.box.width && w.liquid.y[i] <= w.box.height)
+    }
+    std.r#test.assert_msg(speed / 500.0 < 0.2 && deep > 480, "mean speed ${speed / 500.0}, $deep deep")
+}
+
+test "liquid that is falling keeps falling in a wrapped world" {
+    let w = world_from("eddy1 ink_on=0 liquid_on=1 liquid_count=200 edges=2")
+    play(mut w, 60)
+    let down: f32 = 0.0
+    for v in w.liquid.vy { down += v }
+    assert(w.liquid.len() == 200 && down / 200.0 > 1.0)
+}
+
+test "sparks that live for ever are all out from the start" {
+    let w = world_from("eddy1 ink_on=0 sparks_on=1 spark_count=300 spark_forever=1")
+    play(mut w, 3)
+    let out = [i for i in 0..w.sparks.len() if w.sparks.alive(i)].len()
+    assert(out == w.sparks.len() && out > 250)
+}
+
+test "sparks stream from a place instead of arriving at once" {
+    let w = world_from("eddy1 ink_on=0 sparks_on=1 spark_count=400 spark_spawn=3 spark_life=4")
+    play(mut w, 30)
+    let early = [i for i in 0..w.sparks.len() if w.sparks.alive(i)].len()
+    play(mut w, 270)
+    let later = [i for i in 0..w.sparks.len() if w.sparks.alive(i)].len()
+    std.r#test.assert_msg(early > 0 && early < later / 3 && later > 250, "$early then $later")
+}
+
+test "a quick tap still leaves ink" {
+    let w = world_from("eddy1 ink_detail=32 ink_fine=1")
+    w.touch(4, 0.5, 0.5)
+    w.lift(4)
+    play(mut w, 2)
+    let sum: f32 = 0.0
+    for v in w.ink.dye { sum += v }
+    assert(sum > 0.5)
+}
+
+test "turning the phone keeps every drop on screen" {
+    let w = world_from("eddy1 ink_on=0 liquid_on=1 liquid_count=300")
+    play(mut w, 10)
+    w.resize(844.0, 390.0)
+    play(mut w, 2)
+    assert(w.box.width > w.box.height && w.liquid.len() == 300)
+    for x in w.liquid.x { assert(x >= 0.0 && x <= w.box.width) }
+}
+
+test "asking for a huge ink grid is capped" {
+    let w = world_from("eddy1 ink_detail=200 ink_fine=5 precision=2")
+    assert(w.ink.nx == 8 || w.ink.dye_width() > 0)
+    w.step(0.0)
+    assert(w.ink.dye_width() * w.ink.dye_height() < 700_000)
+}

@@ -1,0 +1,300 @@
+/// Every setting in the app, declared once. The host builds its whole panel from
+/// [[schema_json]], so a new row here is a new slider on screen with no other edit.
+namespace eddy
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Knob {
+    // World
+    Speed, Gravity, GravityAngle, Tilt, Wind, WindAngle, Gusts, Turbulence, TurbulenceScale,
+    TurbulenceSpeed, TurbulenceLayers, Spin, CentrePull, Edges,
+    // Touch
+    TouchSize, TouchForce, TouchInk, TouchHeat, TouchSparks, TouchLiquid, TouchColour, TouchHue,
+    ColourPace, Symmetry, Mirror, Drifters, DrifterSpeed, DrifterForce, DrifterInk,
+    // Ink
+    InkOn, InkFade, InkDrag, InkSwirl, InkViscosity, InkSpread, InkSharpness, InkField, HeatLift,
+    HeatCooling, HeatSwell, InkWeight, PressureMemory, InkColour, InkRange, InkStrength, InkRelief,
+    InkShine, InkLightAngle, InkContours, InkBands,
+    // Sparks
+    SparksOn, SparkCount, SparkSpawn, SparkSpread, SparkLife, SparkForever, SparkLaunch, SparkWeight,
+    SparkDrag, SparkCarry, SparkField, SparkHome, SparkJitter, SparkBounce, SparkLimit, SparkStir,
+    SparkInk, SparkColour, SparkRange, SparkSize, SparkVary, SparkShape, SparkStretch, SparkOpacity,
+    SparkTrails, SparkBlend,
+    // Swarm
+    SwarmOn, SwarmRange, SwarmSpace, SwarmFlock, SwarmGather, SwarmRules, SwarmKinds, SwarmSeed,
+    SwarmCore, SwarmLimit,
+    // Liquid
+    LiquidOn, LiquidCount, LiquidSize, LiquidPacking, LiquidStiffness, LiquidNear, LiquidCling,
+    LiquidThickness, LiquidDamping, LiquidWeight, LiquidBounce, LiquidGrip, LiquidField, LiquidCarry,
+    LiquidStir, LiquidInk, LiquidSteps, LiquidColour, LiquidRange, LiquidStyle, LiquidBlob,
+    LiquidOpacity, LiquidGloss, LiquidRim, LiquidBend,
+    // Colour
+    Palette, Stop1, Stop2, Stop3, Stop4, Stop5, Backdrop, WallColour, HueShift, HueCycle, Saturation,
+    // Picture
+    Exposure, Contrast, Glow, GlowReach, GlowFloor, Vignette, Split, Grain, Pixels, Kaleidoscope,
+    KaleidoscopeTurn,
+    // Quality
+    InkDetail, InkFine, Precision, RenderScale, AutoQuality,
+}
+
+pub const KNOB_COUNT: u64 = 138
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Group { World, Touch, Ink, Sparks, Swarm, Liquid, Colour, Picture, Quality }
+
+pub const GROUP_NAMES: [str; 9] = ["World", "Touch", "Ink", "Sparks", "Swarm", "Liquid", "Colour", "Picture", "Quality"]
+
+/// How the host draws a knob: a slider, a whole-number slider, a switch, a list, a colour well
+/// (`0xRRGGBB`, exact in `f32`) or a direction in degrees with 0 pointing down.
+@derive(Copy, Eq)
+pub enum KnobKind { Slide, Whole, Switch, List, Swatch, Angle }
+
+pub struct KnobSpec {
+    pub knob: Knob
+    pub group: Group
+    pub section: str
+    pub key: str
+    pub label: str
+    pub kind: KnobKind
+    pub low: f32
+    pub high: f32
+    pub start: f32
+    pub options: str
+    pub help: str
+    /// Slider travel is raised to this power, so small values get more of the track.
+    pub curve: f32
+}
+
+priv fn slide(knob: Knob, group: Group, move section: str, move key: str, move label: str, low: f32, high: f32, start: f32, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .Slide, low, high, start, options: "", help, curve: 1.0 }
+}
+
+priv fn fine(knob: Knob, group: Group, move section: str, move key: str, move label: str, low: f32, high: f32, start: f32, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .Slide, low, high, start, options: "", help, curve: 2.0 }
+}
+
+priv fn whole(knob: Knob, group: Group, move section: str, move key: str, move label: str, low: f32, high: f32, start: f32, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .Whole, low, high, start, options: "", help, curve: 1.0 }
+}
+
+priv fn toggle(knob: Knob, group: Group, move section: str, move key: str, move label: str, start: f32, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .Switch, low: 0.0, high: 1.0, start, options: "", help, curve: 1.0 }
+}
+
+priv fn list(knob: Knob, group: Group, move section: str, move key: str, move label: str, last: f32, start: f32, move options: str, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .List, low: 0.0, high: last, start, options, help, curve: 1.0 }
+}
+
+priv fn swatch(knob: Knob, group: Group, move section: str, move key: str, move label: str, start: f32, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .Swatch, low: 0.0, high: 16777215.0, start, options: "", help, curve: 1.0 }
+}
+
+priv fn angle(knob: Knob, group: Group, move section: str, move key: str, move label: str, start: f32, move help: str) -> KnobSpec {
+    KnobSpec { knob, group, section, key, label, kind: .Angle, low: -180.0, high: 180.0, start, options: "", help, curve: 1.0 }
+}
+
+pub const KNOBS: [KnobSpec; 138] = [
+    slide(.Speed, .World, "Time", "speed", "Time speed", 0.0, 3.0, 1.0, "How fast everything moves. 0 freezes it."),
+    slide(.Gravity, .World, "Gravity", "gravity", "Gravity", 0.0, 5.0, 1.0, "Pull on sparks, liquid and heavy ink."),
+    angle(.GravityAngle, .World, "Gravity", "gravity_angle", "Gravity direction", 0.0, "0 is down, 90 is left, 180 is up."),
+    toggle(.Tilt, .World, "Gravity", "tilt", "Tilt the phone", 0.0, "Gravity follows how you hold the phone. Needs Safari."),
+    slide(.Wind, .World, "Wind", "wind", "Wind", 0.0, 4.0, 0.0, "Steady push across the whole screen."),
+    angle(.WindAngle, .World, "Wind", "wind_angle", "Wind direction", -90.0, "0 is down, 90 is left, 180 is up."),
+    slide(.Gusts, .World, "Wind", "gusts", "Gusts", 0.0, 1.0, 0.3, "How much the wind comes and goes."),
+    slide(.Turbulence, .World, "Turbulence", "turbulence", "Turbulence", 0.0, 6.0, 0.0, "Swirling currents that push every layer."),
+    fine(.TurbulenceScale, .World, "Turbulence", "turbulence_scale", "Eddy size", 0.3, 14.0, 3.0, "Low is a few big swirls, high is many small ones."),
+    slide(.TurbulenceSpeed, .World, "Turbulence", "turbulence_speed", "Eddy change", 0.0, 3.0, 0.3, "How quickly the currents rearrange."),
+    whole(.TurbulenceLayers, .World, "Turbulence", "turbulence_layers", "Eddy layers", 1.0, 4.0, 2.0, "Extra layers add finer swirls on top."),
+    slide(.Spin, .World, "Centre", "spin", "Spin", -5.0, 5.0, 0.0, "Turns the whole world around its centre."),
+    slide(.CentrePull, .World, "Centre", "centre_pull", "Centre pull", -5.0, 5.0, 0.0, "Draws everything in, or pushes it out below 0."),
+    list(.Edges, .World, "Edges", "edges", "Screen edges", 2.0, 0.0, "Walls,Open,Wrap", "Walls hold, open lets things leave, wrap joins opposite sides."),
+
+    fine(.TouchSize, .Touch, "Finger", "touch_size", "Finger size", 0.02, 0.6, 0.11, "Reach of your touch, as a share of the screen width."),
+    slide(.TouchForce, .Touch, "Finger", "touch_force", "Finger strength", 0.0, 5.0, 1.0, "How hard every tool pushes."),
+    slide(.TouchInk, .Touch, "Leaves behind", "touch_ink", "Ink from finger", 0.0, 4.0, 1.0, "Colour left in the ink as you drag."),
+    slide(.TouchHeat, .Touch, "Leaves behind", "touch_heat", "Heat from finger", 0.0, 4.0, 0.0, "Warms the ink so it rises."),
+    slide(.TouchSparks, .Touch, "Leaves behind", "touch_sparks", "Sparks from Pour", 0.0, 4.0, 1.0, "How many sparks the Pour tool throws."),
+    slide(.TouchLiquid, .Touch, "Leaves behind", "touch_liquid", "Liquid from Pour", 0.0, 4.0, 1.0, "How much liquid the Pour tool adds."),
+    list(.TouchColour, .Touch, "Colour", "touch_colour", "Finger colour", 3.0, 0.0, "Cycle,Each finger,Direction,Fixed", "Where on the palette your colour comes from."),
+    slide(.TouchHue, .Touch, "Colour", "touch_hue", "Fixed colour", 0.0, 1.0, 0.7, "Palette position used by Fixed."),
+    slide(.ColourPace, .Touch, "Colour", "colour_pace", "Cycle pace", 0.0, 2.0, 0.15, "How fast Cycle walks through the palette."),
+    whole(.Symmetry, .Touch, "Symmetry", "symmetry", "Copies", 1.0, 12.0, 1.0, "Repeats every touch around the centre."),
+    toggle(.Mirror, .Touch, "Symmetry", "mirror", "Mirror copies", 0.0, "Flips every second copy."),
+    whole(.Drifters, .Touch, "Ghost fingers", "drifters", "Ghost fingers", 0.0, 8.0, 0.0, "Invisible fingers that stir on their own."),
+    slide(.DrifterSpeed, .Touch, "Ghost fingers", "drifter_speed", "Ghost speed", 0.0, 4.0, 1.0, "How fast they wander."),
+    slide(.DrifterForce, .Touch, "Ghost fingers", "drifter_force", "Ghost strength", 0.0, 4.0, 1.0, "How hard they stir."),
+    slide(.DrifterInk, .Touch, "Ghost fingers", "drifter_ink", "Ghost ink", 0.0, 4.0, 1.0, "Colour they leave behind."),
+
+    toggle(.InkOn, .Ink, "Flow", "ink_on", "Ink on", 1.0, "The smoke-like fluid that fills the screen."),
+    fine(.InkFade, .Ink, "Flow", "ink_fade", "Ink fade", 0.0, 4.0, 0.35, "How fast colour disappears. 0 keeps it forever."),
+    fine(.InkDrag, .Ink, "Flow", "ink_drag", "Flow drag", 0.0, 6.0, 0.25, "How fast motion dies down."),
+    fine(.InkSwirl, .Ink, "Flow", "ink_swirl", "Curl", 0.0, 4.0, 0.6, "Feeds small whirls so the flow stays lively."),
+    fine(.InkViscosity, .Ink, "Flow", "ink_viscosity", "Thickness", 0.0, 1.0, 0.0, "Low is air, high is syrup."),
+    fine(.InkSpread, .Ink, "Flow", "ink_spread", "Colour bleed", 0.0, 1.0, 0.0, "Colour soaks outward like ink in wet paper."),
+    slide(.InkSharpness, .Ink, "Flow", "ink_sharpness", "Crispness", 0.0, 1.0, 0.7, "Keeps thin wisps instead of blurring them."),
+    slide(.InkField, .Ink, "Flow", "ink_field", "Feels forces", 0.0, 4.0, 1.0, "Response to wind, turbulence, magnets and spin."),
+    slide(.HeatLift, .Ink, "Heat", "heat_lift", "Heat lift", -8.0, 8.0, 2.0, "How strongly warm ink rises."),
+    fine(.HeatCooling, .Ink, "Heat", "heat_cooling", "Cooling", 0.0, 6.0, 0.8, "How fast heat is lost."),
+    slide(.HeatSwell, .Ink, "Heat", "heat_swell", "Heat swell", 0.0, 4.0, 0.0, "Hot ink expands, like a flame."),
+    slide(.InkWeight, .Ink, "Heat", "ink_weight", "Ink weight", -4.0, 4.0, 0.0, "Heavy ink sinks, light ink floats."),
+    slide(.PressureMemory, .Ink, "Flow", "pressure_memory", "Pressure memory", 0.0, 1.0, 0.85, "Carries pressure between frames. High is smoother."),
+    list(.InkColour, .Ink, "Look", "ink_colour", "Ink colours by", 5.0, 0.0, "As poured,Thickness,Speed,Heat,Spin,Pressure", "What the palette is mapped to."),
+    fine(.InkRange, .Ink, "Look", "ink_range", "Colour range", 0.05, 8.0, 1.0, "Stretches the palette over the ink."),
+    fine(.InkStrength, .Ink, "Look", "ink_strength", "Ink strength", 0.0, 4.0, 1.0, "How solid the ink looks."),
+    slide(.InkRelief, .Ink, "Look", "ink_relief", "Relief", 0.0, 3.0, 0.4, "Lights the ink as if it had height."),
+    slide(.InkShine, .Ink, "Look", "ink_shine", "Shine", 0.0, 3.0, 0.2, "Glossy highlights on the relief."),
+    angle(.InkLightAngle, .Ink, "Look", "ink_light_angle", "Light direction", 150.0, "Where the relief light comes from."),
+    slide(.InkContours, .Ink, "Look", "ink_contours", "Contour lines", 0.0, 1.0, 0.0, "Draws map-like lines through the ink."),
+    whole(.InkBands, .Ink, "Look", "ink_bands", "Colour steps", 0.0, 16.0, 0.0, "Flattens colour into this many steps. 0 is smooth."),
+
+    toggle(.SparksOn, .Sparks, "Supply", "sparks_on", "Sparks on", 0.0, "Free particles that ride the forces."),
+    KnobSpec { knob: .SparkCount, group: .Sparks, section: "Supply", key: "spark_count", label: "How many", kind: .Whole, low: 0.0, high: 100000.0, start: 16000.0, options: "", help: "Particles alive at once.", curve: 2.0 },
+    list(.SparkSpawn, .Sparks, "Supply", "spark_spawn", "Appear", 5.0, 0.0, "Everywhere,Centre,Ring,Top,Bottom,Only when poured", "Where new sparks are born."),
+    slide(.SparkSpread, .Sparks, "Supply", "spark_spread", "Birth area", 0.0, 1.0, 0.35, "Size of the birth area for Centre, Ring, Top and Bottom."),
+    fine(.SparkLife, .Sparks, "Supply", "spark_life", "Lifetime", 0.1, 30.0, 6.0, "Seconds before a spark is reborn."),
+    toggle(.SparkForever, .Sparks, "Supply", "spark_forever", "Live forever", 0.0, "Sparks never fade or respawn."),
+    fine(.SparkLaunch, .Sparks, "Supply", "spark_launch", "Launch speed", 0.0, 4.0, 0.1, "Speed at birth, in a random direction."),
+    slide(.SparkWeight, .Sparks, "Motion", "spark_weight", "Weight", -4.0, 4.0, 0.0, "Response to gravity. Below 0 floats."),
+    fine(.SparkDrag, .Sparks, "Motion", "spark_drag", "Air drag", 0.0, 12.0, 1.0, "Slows sparks down."),
+    fine(.SparkCarry, .Sparks, "Motion", "spark_carry", "Carried by ink", 0.0, 30.0, 6.0, "How tightly sparks follow the flow."),
+    slide(.SparkField, .Sparks, "Motion", "spark_field", "Feels forces", 0.0, 4.0, 1.0, "Response to wind, turbulence, magnets and spin."),
+    fine(.SparkHome, .Sparks, "Motion", "spark_home", "Pull home", 0.0, 60.0, 0.0, "A spring back to where each spark was born."),
+    fine(.SparkJitter, .Sparks, "Motion", "spark_jitter", "Jitter", 0.0, 8.0, 0.0, "Random kicks."),
+    slide(.SparkBounce, .Sparks, "Motion", "spark_bounce", "Bounce", 0.0, 1.0, 0.6, "Speed kept after hitting a wall."),
+    fine(.SparkLimit, .Sparks, "Motion", "spark_limit", "Top speed", 0.05, 12.0, 6.0, "Nothing goes faster than this."),
+    slide(.SparkStir, .Sparks, "Trades with ink", "spark_stir", "Stirs the ink", 0.0, 4.0, 0.0, "Moving sparks drag the ink along."),
+    slide(.SparkInk, .Sparks, "Trades with ink", "spark_ink", "Leaves ink", 0.0, 4.0, 0.0, "Sparks paint as they go."),
+    list(.SparkColour, .Sparks, "Look", "spark_colour", "Colour by", 5.0, 0.0, "Speed,Age,Direction,Kind,Position,Random", "What the palette is mapped to."),
+    fine(.SparkRange, .Sparks, "Look", "spark_range", "Colour range", 0.05, 6.0, 1.0, "Stretches the palette over the sparks."),
+    fine(.SparkSize, .Sparks, "Look", "spark_size", "Size", 0.3, 40.0, 2.2, "Size on screen, in points."),
+    slide(.SparkVary, .Sparks, "Look", "spark_vary", "Size variety", 0.0, 1.0, 0.4, "Mixes small and large sparks."),
+    list(.SparkShape, .Sparks, "Look", "spark_shape", "Shape", 4.0, 0.0, "Dot,Soft glow,Ring,Square,Star", "What each spark is drawn as."),
+    fine(.SparkStretch, .Sparks, "Look", "spark_stretch", "Streak", 0.0, 4.0, 0.3, "Stretches sparks along their motion."),
+    fine(.SparkOpacity, .Sparks, "Look", "spark_opacity", "Opacity", 0.0, 1.0, 0.8, "See-through to solid."),
+    slide(.SparkTrails, .Sparks, "Look", "spark_trails", "Trails", 0.0, 1.0, 0.0, "How long sparks linger behind themselves."),
+    list(.SparkBlend, .Sparks, "Look", "spark_blend", "Blending", 1.0, 0.0, "Light,Paint", "Light adds up and glows, paint covers."),
+
+    toggle(.SwarmOn, .Swarm, "Neighbours", "swarm_on", "Swarm on", 0.0, "Sparks notice each other. Needs Sparks on."),
+    fine(.SwarmRange, .Swarm, "Neighbours", "swarm_range", "Sight", 0.01, 0.25, 0.06, "How far each spark can see."),
+    fine(.SwarmSpace, .Swarm, "Flocking", "swarm_space", "Personal space", 0.0, 10.0, 1.5, "Pushes close neighbours apart."),
+    fine(.SwarmFlock, .Swarm, "Flocking", "swarm_flock", "Follow", 0.0, 10.0, 0.0, "Matches the heading of neighbours."),
+    slide(.SwarmGather, .Swarm, "Flocking", "swarm_gather", "Gather", -5.0, 5.0, 0.0, "Steers to the middle of the neighbours."),
+    fine(.SwarmRules, .Swarm, "Kinds", "swarm_rules", "Attraction rules", 0.0, 10.0, 0.0, "Each kind likes some kinds and avoids others."),
+    whole(.SwarmKinds, .Swarm, "Kinds", "swarm_kinds", "Kinds", 1.0, 8.0, 4.0, "How many different kinds of spark."),
+    whole(.SwarmSeed, .Swarm, "Kinds", "swarm_seed", "Rule set", 0.0, 999.0, 7.0, "Every number is a different set of rules."),
+    slide(.SwarmCore, .Swarm, "Kinds", "swarm_core", "Core size", 0.05, 0.8, 0.3, "Inside this share of sight, rules always repel."),
+    whole(.SwarmLimit, .Swarm, "Neighbours", "swarm_limit", "Most neighbours", 4.0, 96.0, 32.0, "Fewer is faster, more is smoother."),
+
+    toggle(.LiquidOn, .Liquid, "Supply", "liquid_on", "Liquid on", 0.0, "Heavy liquid that splashes and pools."),
+    KnobSpec { knob: .LiquidCount, group: .Liquid, section: "Supply", key: "liquid_count", label: "How much", kind: .Whole, low: 0.0, high: 9000.0, start: 2600.0, options: "", help: "Drops poured in at the start. Pour adds more.", curve: 1.4 },
+    fine(.LiquidSize, .Liquid, "Body", "liquid_size", "Drop size", 0.016, 0.09, 0.036, "Bigger drops fill more space with fewer particles."),
+    fine(.LiquidPacking, .Liquid, "Body", "liquid_packing", "Packing", 0.8, 8.0, 2.6, "How tightly drops sit together."),
+    fine(.LiquidStiffness, .Liquid, "Body", "liquid_stiffness", "Stiffness", 0.0, 1.0, 0.35, "Low squashes like foam, high resists like water."),
+    fine(.LiquidNear, .Liquid, "Body", "liquid_near", "Close push", 0.0, 1.0, 0.35, "Stops drops from collapsing into clumps."),
+    fine(.LiquidCling, .Liquid, "Body", "liquid_cling", "Cling", 0.0, 1.0, 0.25, "Surface tension. High pulls into beads."),
+    fine(.LiquidThickness, .Liquid, "Body", "liquid_thickness", "Syrup", 0.0, 1.0, 0.03, "Low is water, high is honey."),
+    fine(.LiquidDamping, .Liquid, "Body", "liquid_damping", "Splash damping", 0.0, 1.0, 0.1, "Softens hard impacts."),
+    slide(.LiquidWeight, .Liquid, "Motion", "liquid_weight", "Weight", -3.0, 4.0, 1.0, "Response to gravity. Below 0 floats up."),
+    slide(.LiquidBounce, .Liquid, "Motion", "liquid_bounce", "Bounce", 0.0, 1.0, 0.15, "Speed kept after hitting a wall."),
+    slide(.LiquidGrip, .Liquid, "Motion", "liquid_grip", "Wall grip", 0.0, 1.0, 0.02, "How much walls slow the liquid."),
+    slide(.LiquidField, .Liquid, "Motion", "liquid_field", "Feels forces", 0.0, 4.0, 1.0, "Response to wind, turbulence, magnets and spin."),
+    fine(.LiquidCarry, .Liquid, "Trades with ink", "liquid_carry", "Carried by ink", 0.0, 12.0, 0.0, "The flow drags liquid along."),
+    slide(.LiquidStir, .Liquid, "Trades with ink", "liquid_stir", "Stirs the ink", 0.0, 4.0, 0.5, "Moving liquid drags the ink along."),
+    slide(.LiquidInk, .Liquid, "Trades with ink", "liquid_ink", "Leaves ink", 0.0, 4.0, 0.0, "Liquid stains the ink around it."),
+    whole(.LiquidSteps, .Liquid, "Body", "liquid_steps", "Steps per frame", 1.0, 8.0, 3.0, "More is steadier but slower."),
+    list(.LiquidColour, .Liquid, "Look", "liquid_colour", "Colour by", 4.0, 0.0, "Speed,Pressure,Direction,As poured,One colour", "What the palette is mapped to."),
+    fine(.LiquidRange, .Liquid, "Look", "liquid_range", "Colour range", 0.05, 6.0, 1.0, "Stretches the palette. Picks the shade for One colour."),
+    list(.LiquidStyle, .Liquid, "Look", "liquid_style", "Surface", 3.0, 0.0, "Glass,Paint,Metal,Drops", "How the liquid is drawn."),
+    slide(.LiquidBlob, .Liquid, "Look", "liquid_blob", "Smoothness", 0.4, 3.0, 1.2, "High melts drops into one surface."),
+    slide(.LiquidOpacity, .Liquid, "Look", "liquid_opacity", "Opacity", 0.0, 1.0, 0.85, "See-through to solid."),
+    slide(.LiquidGloss, .Liquid, "Look", "liquid_gloss", "Gloss", 0.0, 3.0, 1.0, "Bright highlights on the surface."),
+    slide(.LiquidRim, .Liquid, "Look", "liquid_rim", "Rim light", 0.0, 3.0, 0.6, "Glow along the edges."),
+    slide(.LiquidBend, .Liquid, "Look", "liquid_bend", "Bends light", 0.0, 3.0, 1.0, "Distorts what is behind the liquid."),
+
+    list(.Palette, .Colour, "Palette", "palette", "Palette", 15.0, 1.0, "My colours,Reef,Ember,Orchid,Glacier,Citrus,Moss,Candy,Dusk,Copper,Bloom,Deep sea,Aurora,Paper,Mono,Rainbow", "Pick My colours to use the five wells below."),
+    swatch(.Stop1, .Colour, "My colours", "stop1", "Colour 1", 1055291.0, "Start of the palette."),
+    swatch(.Stop2, .Colour, "My colours", "stop2", "Colour 2", 1995170.0, "A quarter along."),
+    swatch(.Stop3, .Colour, "My colours", "stop3", "Colour 3", 5296800.0, "The middle."),
+    swatch(.Stop4, .Colour, "My colours", "stop4", "Colour 4", 16763988.0, "Three quarters along."),
+    swatch(.Stop5, .Colour, "My colours", "stop5", "Colour 5", 16740188.0, "End of the palette."),
+    swatch(.Backdrop, .Colour, "Scene", "backdrop", "Background", 329228.0, "Behind everything."),
+    swatch(.WallColour, .Colour, "Scene", "wall_colour", "Drawn walls", 9079434.0, "Colour of walls you draw."),
+    slide(.HueShift, .Colour, "Shift", "hue_shift", "Hue shift", 0.0, 1.0, 0.0, "Turns every colour around the wheel."),
+    slide(.HueCycle, .Colour, "Shift", "hue_cycle", "Hue drift", 0.0, 1.0, 0.0, "Keeps the hue turning on its own."),
+    slide(.Saturation, .Colour, "Shift", "saturation", "Saturation", 0.0, 2.5, 1.0, "0 is grey."),
+
+    fine(.Exposure, .Picture, "Tone", "exposure", "Brightness", 0.1, 5.0, 1.0, "Overall light."),
+    slide(.Contrast, .Picture, "Tone", "contrast", "Contrast", 0.3, 2.5, 1.0, "Difference between dark and light."),
+    slide(.Glow, .Picture, "Glow", "glow", "Glow", 0.0, 4.0, 0.6, "Light spilling from bright parts."),
+    slide(.GlowReach, .Picture, "Glow", "glow_reach", "Glow reach", 0.0, 1.0, 0.6, "Tight halo to wide haze."),
+    slide(.GlowFloor, .Picture, "Glow", "glow_floor", "Glow threshold", 0.0, 2.0, 0.35, "Only parts brighter than this glow."),
+    slide(.Vignette, .Picture, "Lens", "vignette", "Dark corners", 0.0, 2.0, 0.25, "Fades the edges of the picture."),
+    slide(.Split, .Picture, "Lens", "split", "Colour split", 0.0, 3.0, 0.0, "Separates red and blue towards the edges."),
+    slide(.Grain, .Picture, "Lens", "grain", "Grain", 0.0, 1.0, 0.05, "Film noise. A little hides banding."),
+    whole(.Pixels, .Picture, "Lens", "pixels", "Pixel size", 0.0, 32.0, 0.0, "Chunky pixels. 0 is off."),
+    whole(.Kaleidoscope, .Picture, "Lens", "kaleidoscope", "Kaleidoscope", 0.0, 16.0, 0.0, "Folds the picture into this many slices. 0 is off."),
+    slide(.KaleidoscopeTurn, .Picture, "Lens", "kaleidoscope_turn", "Kaleidoscope turn", -1.0, 1.0, 0.1, "Rotates the slices."),
+
+    whole(.InkDetail, .Quality, "Ink", "ink_detail", "Flow detail", 24.0, 200.0, 84.0, "Cells across the narrow side of the flow. Higher is slower."),
+    whole(.InkFine, .Quality, "Ink", "ink_fine", "Colour detail", 1.0, 5.0, 3.0, "Colour cells per flow cell. Higher is crisper and slower."),
+    whole(.Precision, .Quality, "Ink", "precision", "Solver passes", 2.0, 80.0, 18.0, "More passes swirl more and leak less."),
+    slide(.RenderScale, .Quality, "Picture", "render_scale", "Picture sharpness", 0.3, 1.0, 0.75, "Share of the full screen resolution."),
+    toggle(.AutoQuality, .Quality, "Picture", "auto_quality", "Keep it smooth", 1.0, "Lowers detail when frames run slow."),
+]
+
+/// Sources a knob can be driven by. `Drift` is smooth noise, `Steps` jumps to a new value each
+/// cycle, and `Sound` follows the microphone level the host reports.
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Wave { Off, Sine, Triangle, Ramp, Square, Drift, Steps, Sound }
+
+pub const WAVE_NAMES: str = "Off,Sine,Triangle,Ramp,Square,Drift,Steps,Sound"
+
+/// One knob's motion: `depth` is the share of the knob's range it swings by, `rate` is cycles
+/// per second and `phase` is where in the cycle it starts.
+@derive(Copy)
+pub struct Motion {
+    pub wave: Wave = .Off
+    pub depth: f32 = 0.25
+    pub rate: f32 = 0.2
+    pub phase: f32 = 0.0
+}
+
+/// The wave's height at `turns` cycles, in `-1..=1`. `Sound` reads `level`, in `0..=1`.
+pub fn Motion.height(m: Motion, turns: f32, level: f32) -> f32 {
+    let t = (turns + m.phase).fract()
+    let at = if t < 0.0 { t + 1.0 } else { t }
+    match m.wave {
+        .Off => 0.0,
+        .Sine => (at * TAU).sin(),
+        .Triangle => if at < 0.5 { at * 4.0 - 1.0 } else { 3.0 - at * 4.0 },
+        .Ramp => at * 2.0 - 1.0,
+        .Square => if at < 0.5 { 1.0 } else { -1.0 },
+        .Drift => {
+            let n = noise.Noise { seed: 91 }
+            (n.simplex2(turns, m.phase * 17.0 + 3.7).value * 1.4).clamp(-1.0, 1.0)
+        }
+        .Steps => noise.Noise { seed: 37 }.signed((turns + m.phase).floor().to_i32(), 0, 0, 0),
+        .Sound => level * 2.0 - 1.0,
+    }
+}
+
+pub const TAU: f32 = 6.2831853
+
+/// The value kept in range and on the knob's own steps. A NaN or an infinity falls back to the
+/// starting value, so a bad pasted code can't poison the simulation.
+pub fn KnobSpec.fit(s: KnobSpec, value: f32) -> f32 {
+    if !value.is_finite() { return s.start }
+    let v = value.clamp(s.low, s.high)
+    match s.kind {
+        .Slide | .Angle => v,
+        .Whole | .Switch | .List | .Swatch => v.round(),
+    }
+}
+
+/// Whether a wave may drive this knob. Lists, switches and colours would only flicker, and the
+/// knobs that size the simulation would rebuild it every frame.
+pub fn KnobSpec.moves(s: KnobSpec) -> bool {
+    s.kind is .Slide | .Whole | .Angle && !(s.group is .Quality) && s.knob != Knob.LiquidCount
+}

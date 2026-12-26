@@ -1,0 +1,133 @@
+/// Shared geometry: the world box, bilinear reads, random numbers and the neighbour grid.
+/// World units put the narrow side of the screen at 1, with y pointing down.
+namespace eddy
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Edges { Walls, Open, Wrap }
+
+@derive(Copy)
+pub struct Extent {
+    pub width: f32
+    pub height: f32
+}
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// The vector turned by an angle given as its sine and cosine.
+pub fn Vec2.spun(v: Vec2, sin: f32, cos: f32) -> Vec2 { Vec2 { x: v.x * cos - v.y * sin, y: v.x * sin + v.y * cos } }
+
+/// A small fast generator (xorshift32). Not for anything that must be hard to guess.
+@derive(Copy)
+pub struct Dice { pub state: u32 }
+
+pub fn Dice.seeded(seed: u32) -> Dice {
+    let s = seed.wrapping_mul(0x9e37_79b1).wrapping_add(0x7f4a_7c15)
+    Dice { state: if s == 0 { 1 } else { s } }
+}
+
+/// A value in `0..1`.
+@inline
+@overflow(wrap)
+pub fn Dice.roll(mut d: Dice) -> f32 {
+    let s = d.state
+    s ^= s << 13
+    s ^= s >> 17
+    s ^= s << 5
+    d.state = s
+    (s >> 8).to_f32() * (1.0 / 16777216.0)
+}
+
+/// A value in `-1..1`.
+@inline
+pub fn Dice.swing(mut d: Dice) -> f32 { d.roll() * 2.0 - 1.0 }
+
+/// Smooth falloff from 1 at the centre to 0 at the rim, where `ratio` is squared distance over
+/// squared radius.
+@inline(always)
+pub fn bump(ratio: f32) -> f32 {
+    let t = 1.0 - ratio
+    if t <= 0.0 { 0.0 } else { t * t }
+}
+
+/// Brings a coordinate back inside `0..size` for a wrapped world.
+@inline
+pub fn wrap_into(x: f32, size: f32) -> f32 {
+    if x >= 0.0 && x < size { return x }
+    let r = x.rem_euclid(size)
+    if r >= size || !r.is_finite() { 0.0 } else { r }
+}
+
+/// The share of a value left after `dt` seconds of exponential loss at `rate` per second.
+@inline
+pub fn keep(rate: f32, dt: f32) -> f32 { (-rate * dt).exp() }
+
+/// Bilinear read of a grid that stores four floats per cell. `x` and `y` are cell coordinates
+/// whose floor and floor + 1 must both be inside the grid.
+@inline(always)
+@overflow(wrap)
+pub fn tap4(cells: [f32], stride: u64, x: f32, y: f32) -> simd<f32, 4> {
+    let (fx, fy) = (x.floor(), y.floor())
+    let i = (fy.to_u64() * stride + fx.to_u64()) * 4
+    let (tx, ty) = (std.simd.f32x4.splat(x - fx), std.simd.f32x4.splat(y - fy))
+    let a = std.simd.f32x4.load_slice(cells, i)
+    let b = std.simd.f32x4.load_slice(cells, i + 4)
+    let c = std.simd.f32x4.load_slice(cells, i + stride * 4)
+    let d = std.simd.f32x4.load_slice(cells, i + stride * 4 + 4)
+    let top = a + (b - a) * tx
+    let low = c + (d - c) * tx
+    top + (low - top) * ty
+}
+
+/// Grows with `fill` or cuts back to exactly `len` items, keeping what is already there.
+pub fn set_len<T: std.Clone>(mut v: Vec<T>, len: u64, fill: T) {
+    if v.len() > len { v.truncate(len) }
+    if v.len() < len { v.reserve(len - v.len()) }
+    while v.len() < len { v.push(fill.clone()) }
+}
+
+/// Uniform buckets over the world. After [[Cells.build]], bucket `c` holds
+/// `order[start[c]..start[c + 1]]`.
+pub struct Cells {
+    pub nx: u64 = 1
+    pub ny: u64 = 1
+    pub start: Vec<u32> = []
+    pub order: Vec<u32> = []
+    priv home: Vec<u32> = []
+}
+
+/// Sorts the first `count` points into buckets at least `reach` wide.
+@overflow(wrap)
+pub fn Cells.build(mut c: Cells, xs: [f32], ys: [f32], count: u64, reach: f32, box: Extent) {
+    c.nx = std.num.clamp((box.width / reach).to_u64(), 1, 512)
+    c.ny = std.num.clamp((box.height / reach).to_u64(), 1, 512)
+    let total = c.nx * c.ny
+    c.start.clear()
+    set_len(mut c.start, total + 1, 0)
+    set_len(mut c.home, count, 0)
+    set_len(mut c.order, count, 0)
+    let (sx, sy) = (c.nx.to_f32() / box.width, c.ny.to_f32() / box.height)
+    for i in 0..count {
+        let cx = std.num.min((xs[i] * sx).to_u64(), c.nx - 1)
+        let cy = std.num.min((ys[i] * sy).to_u64(), c.ny - 1)
+        let k = cy * c.nx + cx
+        c.home[i] = k.to_u32()
+        c.start[k + 1] += 1
+    }
+    for k in 0..total { c.start[k + 1] += c.start[k] }
+    // Fill back to front so each bucket keeps its points in order and `start` ends exact.
+    let i = count
+    while i > 0 {
+        i -= 1
+        let k = c.home[i].to_u64() + 1
+        c.start[k] -= 1
+        c.order[c.start[k].to_u64()] = i.to_u32()
+    }
+    // Every `start[k + 1]` now holds bucket `k`'s first slot; shift them down one place.
+    for k in 0..total { c.start[k] = c.start[k + 1] }
+    c.start[total] = count.to_u32()
+}

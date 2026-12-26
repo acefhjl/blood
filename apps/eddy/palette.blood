@@ -1,0 +1,88 @@
+/// Palettes: five sRGB stops blended in OKLab into a 256-entry linear-light ramp.
+namespace eddy
+
+pub const RAMP_LEN: u64 = 256
+
+/// Named palettes, dark end first, in the order of the `Palette` knob's list after `My colours`.
+priv const PALETTES: [[u32; 5]; 15] = [
+    [0x0a1f33, 0x0f6d84, 0x35c4b5, 0xffd9a0, 0xff6f5c], // Reef
+    [0x1a0508, 0x7a1712, 0xe2491b, 0xffa22e, 0xfff0b8], // Ember
+    [0x1c0b22, 0x7b1f5c, 0xe0457b, 0xff9f9a, 0xffe9dc], // Orchid
+    [0x071a2c, 0x1b5e8c, 0x5fb3d9, 0xbfe9f2, 0xffffff], // Glacier
+    [0x0d2b1d, 0x2f8f3e, 0xc4d72f, 0xffc21a, 0xff7a1a], // Citrus
+    [0x0c1a10, 0x2c5a35, 0x79a35a, 0xd1d49a, 0xf7f3dd], // Moss
+    [0x2a0f3a, 0xff3f8e, 0xffb02e, 0x3fd6c4, 0xf6f7ff], // Candy
+    [0x0d1033, 0x3b3a8f, 0xb0508f, 0xf28a6a, 0xffdf9e], // Dusk
+    [0x130a08, 0x5b2a1c, 0xb5653a, 0xe8b07a, 0xfff1de], // Copper
+    [0x24101a, 0x9c2f4a, 0xf0a0a8, 0xb8d8a8, 0xfbf6e4], // Bloom
+    [0x02060f, 0x06304a, 0x0a7f8f, 0x4fe0c0, 0xe8fff2], // Deep sea
+    [0x050d1f, 0x0e6b5c, 0x3fe08a, 0x9a6bff, 0xff7ad1], // Aurora
+    [0x2b2a28, 0x7d7468, 0xc9b79a, 0xe9dfc9, 0xfffdf6], // Paper
+    [0x080808, 0x3a3a3a, 0x7f7f7f, 0xc4c4c4, 0xffffff], // Mono
+    [0xff3b3b, 0xffc22e, 0x35d06a, 0x3a8bff, 0xd84bff], // Rainbow
+]
+
+@derive(Copy)
+priv struct Lab { l: f32, a: f32, b: f32 }
+
+priv fn linear(channel: u32) -> f32 {
+    let s = (channel & 255).to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).pow(2.4) }
+}
+
+/// Linear-light red, green and blue of a packed `0xRRGGBB`.
+pub fn unpack(rgb: u32) -> [f32; 3] { [linear(rgb >> 16), linear(rgb >> 8), linear(rgb)] }
+
+priv fn cube_root(x: f32) -> f32 { if x <= 0.0 { 0.0 } else { x.pow(1.0 / 3.0) } }
+
+priv fn to_lab(rgb: u32) -> Lab {
+    let c = unpack(rgb)
+    let l = cube_root(0.41222147 * c[0] + 0.53633254 * c[1] + 0.05144600 * c[2])
+    let m = cube_root(0.21190350 * c[0] + 0.68069955 * c[1] + 0.10739696 * c[2])
+    let s = cube_root(0.08830246 * c[0] + 0.28171884 * c[1] + 0.62997870 * c[2])
+    Lab {
+        l: 0.21045426 * l + 0.79361779 * m - 0.00407205 * s,
+        a: 1.97799850 * l - 2.42859221 * m + 0.45059371 * s,
+        b: 0.02590403 * l + 0.78277177 * m - 0.80867577 * s,
+    }
+}
+
+priv fn from_lab(c: Lab) -> [f32; 3] {
+    let l = c.l + 0.39633778 * c.a + 0.21580376 * c.b
+    let m = c.l - 0.10556135 * c.a - 0.06385417 * c.b
+    let s = c.l - 0.08948418 * c.a - 1.29148555 * c.b
+    let (l3, m3, s3) = (l * l * l, m * m * m, s * s * s)
+    [
+        (4.07674166 * l3 - 3.30771159 * m3 + 0.23096993 * s3).clamp(0.0, 1.0),
+        (-1.26843800 * l3 + 2.60975740 * m3 - 0.34131940 * s3).clamp(0.0, 1.0),
+        (-0.00419609 * l3 - 0.70341861 * m3 + 1.70761470 * s3).clamp(0.0, 1.0),
+    ]
+}
+
+/// The five packed stops of palette `index`, where 0 answers `own`.
+pub fn palette_stops(index: u64, own: [u32; 5]) -> [u32; 5] {
+    if index == 0 || index > PALETTES.len() { own } else { PALETTES[index - 1] }
+}
+
+/// Fills `ramp` with [[RAMP_LEN]] linear RGBA entries running through `stops`.
+pub fn fill_ramp(mut ramp: Vec<f32>, stops: [u32; 5]) {
+    let labs = [to_lab(stops[0]), to_lab(stops[1]), to_lab(stops[2]), to_lab(stops[3]), to_lab(stops[4])]
+    ramp.clear()
+    for i in 0..RAMP_LEN {
+        let at = i.to_f32() / (RAMP_LEN - 1).to_f32() * 4.0
+        let k = std.num.min(at.to_u64(), 3)
+        let t = at - k.to_f32()
+        let (p, q) = (labs[k], labs[k + 1])
+        let c = from_lab(Lab { l: p.l + (q.l - p.l) * t, a: p.a + (q.a - p.a) * t, b: p.b + (q.b - p.b) * t })
+        ramp.push(c[0])
+        ramp.push(c[1])
+        ramp.push(c[2])
+        ramp.push(1.0)
+    }
+}
+
+/// The ramp's colour at `tone` in `0..=1`.
+pub fn ramp_at(ramp: [f32], tone: f32) -> [f32; 3] {
+    let i = (tone.clamp(0.0, 1.0) * (RAMP_LEN - 1).to_f32()).to_u64() * 4
+    [ramp[i], ramp[i + 1], ramp[i + 2]]
+}

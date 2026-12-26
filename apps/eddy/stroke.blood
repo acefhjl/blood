@@ -1,0 +1,76 @@
+/// One brush stroke for one step: a finger, a copy of a finger, or a ghost finger. Every layer
+/// applies the same strokes, so all of them react to the same touch.
+namespace eddy
+
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Tool { Push, Pull, Scatter, Swirl, Pour, Wall, Erase }
+
+pub const TOOL_NAMES: str = "Push,Pull,Scatter,Swirl,Pour,Wall,Erase"
+
+@derive(Copy)
+pub struct Stroke {
+    pub tool: Tool
+    pub from: Vec2
+    pub to: Vec2
+    /// World units per second along the stroke.
+    pub velocity: Vec2
+    pub radius: f32
+    pub force: f32
+    pub tone: f32
+    /// Ink and heat laid down per second.
+    pub ink: f32
+    pub heat: f32
+    /// Ghost fingers and fountains only move the ink.
+    pub ink_only: bool = false
+}
+
+/// The nearest point of the stroke to `(x, y)`, as an offset from the point to the stroke.
+@inline
+pub fn Stroke.offset(s: Stroke, x: f32, y: f32) -> Vec2 {
+    let (ex, ey) = (s.to.x - s.from.x, s.to.y - s.from.y)
+    let len2 = ex * ex + ey * ey
+    let t = if len2 < 0.0000001 { 1.0 } else { (((x - s.from.x) * ex + (y - s.from.y) * ey) / len2).clamp(0.0, 1.0) }
+    Vec2 { x: s.from.x + ex * t - x, y: s.from.y + ey * t - y }
+}
+
+/// What a stroke does to something loose at `(x, y)` moving at `v`: the velocity it should have
+/// after `dt`. Used for sparks and liquid; ink has its own rules because it can't be compressed.
+pub fn Stroke.sway(s: Stroke, x: f32, y: f32, v: Vec2, dt: f32) -> Vec2 {
+    let o = s.offset(x, y)
+    // Loose things feel a finger from further away than ink does.
+    let reach = s.radius * if s.tool is .Pull | .Swirl { 2.6 } else { 1.35 }
+    let d2 = o.x * o.x + o.y * o.y
+    let w = bump(d2 / (reach * reach))
+    if w == 0.0 { return v }
+    let d = d2.sqrt().max(0.0001)
+    let (nx, ny) = (o.x / d, o.y / d)
+    match s.tool {
+        .Push | .Pour => {
+            let k = 1.0 - keep(w * s.force * 26.0, dt)
+            Vec2 { x: v.x + (s.velocity.x - v.x) * k, y: v.y + (s.velocity.y - v.y) * k }
+        }
+        .Pull => {
+            // A spring towards the finger with enough damping to gather, not orbit.
+            let (pull, calm) = (w * s.force * 34.0 * dt, keep(w * s.force * 5.0, dt))
+            Vec2 { x: v.x * calm + nx * pull, y: v.y * calm + ny * pull }
+        }
+        .Scatter => {
+            let push = w * s.force * 60.0 * dt
+            Vec2 { x: v.x - nx * push, y: v.y - ny * push }
+        }
+        .Swirl => {
+            let turn = w * s.force * 26.0 * dt
+            Vec2 { x: v.x + (ny + nx * 0.45) * turn, y: v.y + (-nx + ny * 0.45) * turn }
+        }
+        .Wall | .Erase => v,
+    }
+}
+
+/// Whether the eraser covers `(x, y)`.
+@inline
+pub fn Stroke.erases(s: Stroke, x: f32, y: f32) -> bool {
+    if !(s.tool is .Erase) { return false }
+    let o = s.offset(x, y)
+    o.x * o.x + o.y * o.y < s.radius * s.radius
+}

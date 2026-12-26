@@ -1,0 +1,370 @@
+/// Liquid as particles that keep a target density (Clavet's double-density relaxation): crowded
+/// drops push apart, spread ones cling, and a second, sharper push stops them collapsing.
+///
+/// Distances are measured in units of the drop size, so the same knobs work at any size.
+namespace eddy
+
+pub const LIQUID_LIMIT: u64 = 9000
+
+/// Neighbour pairs kept per drop, on average. Crowds past this are thinned, not dropped wholesale.
+priv const PAIRS_EACH: u64 = 28
+
+pub struct Liquid {
+    pub x: Vec<f32> = []
+    pub y: Vec<f32> = []
+    pub vx: Vec<f32> = []
+    pub vy: Vec<f32> = []
+    pub tone: Vec<f32> = []
+    /// Closeness summed over the neighbours; settled liquid sits near the `packing` knob.
+    pub crowd: Vec<f32> = []
+    priv press: Vec<f32> = []
+    priv was_x: Vec<f32> = []
+    priv was_y: Vec<f32> = []
+    priv close: Vec<f32> = []
+    priv spare: Vec<f32> = []
+    priv first: Vec<u32> = []
+    priv second: Vec<u32> = []
+    /// Unit offset x, unit offset y and closeness for each pair.
+    priv link: Vec<f32> = []
+    priv cells: Cells = Cells {}
+}
+
+/// What [[Liquid.step]] reads off the knobs.
+pub struct LiquidRules {
+    pub dt: f32
+    pub steps: u64
+    pub edges: Edges
+    pub size: f32
+    pub packing: f32
+    pub stiffness: f32
+    pub near: f32
+    pub cling: f32
+    pub thickness: f32
+    pub damping: f32
+    pub gravity: Vec2
+    pub bounce: f32
+    pub grip: f32
+    pub field: f32
+    pub carry: f32
+    pub stir: f32
+    pub ink: f32
+}
+
+pub fn Liquid.len(q: Liquid) -> u64 { q.x.len() }
+
+pub fn Liquid.add(mut q: Liquid, at: Vec2, v: Vec2, tone: f32) -> bool {
+    if q.len() >= LIQUID_LIMIT { return false }
+    q.x.push(at.x)
+    q.y.push(at.y)
+    q.vx.push(v.x)
+    q.vy.push(v.y)
+    q.tone.push(tone)
+    q.crowd.push(1.0)
+    q.was_x.push(at.x)
+    q.was_y.push(at.y)
+    q.close.push(0.0)
+    true
+}
+
+priv fn swap_out(mut v: Vec<f32>, i: u64) {
+    let last = v.len() - 1
+    v[i] = v[last]
+    v.truncate(last)
+}
+
+pub fn Liquid.remove(mut q: Liquid, i: u64) {
+    swap_out(mut q.x, i)
+    swap_out(mut q.y, i)
+    swap_out(mut q.vx, i)
+    swap_out(mut q.vy, i)
+    swap_out(mut q.tone, i)
+    swap_out(mut q.crowd, i)
+    swap_out(mut q.was_x, i)
+    swap_out(mut q.was_y, i)
+    swap_out(mut q.close, i)
+}
+
+/// The gap between settled drops, in world units.
+pub fn rest_gap(size: f32, packing: f32) -> f32 {
+    // Closeness squared averages 1/6 over the disc, so `packing * 6` neighbours fill it.
+    size * (3.14159265 / (packing * 6.0)).sqrt()
+}
+
+/// Adds or removes drops until there are `count`. New ones start as a block that falls in.
+pub fn Liquid.fill(mut q: Liquid, count: u64, r: LiquidRules, box: Extent, mut dice: Dice) {
+    while q.len() > count { q.remove(q.len() - 1) }
+    let gap = rest_gap(r.size, r.packing)
+    let across = std.num.max((box.width * 0.72 / gap).to_u64(), 1)
+    let start = q.len()
+    for n in start..std.num.min(count, LIQUID_LIMIT) {
+        let k = n - start
+        let (i, j) = (k % across, k / across)
+        let x = box.width * 0.14 + (i.to_f32() + 0.5 + dice.swing() * 0.1) * gap
+        // Stacked upwards from the lower third, and folded back in if the block is too tall.
+        let y = wrap_into(box.height * 0.82 - (j.to_f32() + dice.swing() * 0.1) * gap, box.height)
+        q.add(Vec2 { x, y }, Vec2 {}, x / box.width)
+    }
+}
+
+/// Reorders one column to bucket order, using `spare` as the other half of the swap.
+@overflow(wrap)
+priv fn reorder(mut v: Vec<f32>, mut spare: Vec<f32>, order: [u32]) {
+    set_len(mut spare, v.len(), 0.0)
+    for k in 0..order.len() { spare[k] = v[order[k].to_u64()] }
+    std.mem.swap(mut v, mut spare)
+}
+
+/// Buckets the drops, puts them in bucket order and lists every pair closer than the drop size.
+@overflow(wrap)
+priv fn Liquid.pair_up(mut q: Liquid, size: f32, edges: Edges, box: Extent) {
+    let count = q.len()
+    q.cells.build(q.x, q.y, count, size, box)
+    reorder(mut q.x, mut q.spare, q.cells.order)
+    reorder(mut q.y, mut q.spare, q.cells.order)
+    reorder(mut q.vx, mut q.spare, q.cells.order)
+    reorder(mut q.vy, mut q.spare, q.cells.order)
+    reorder(mut q.tone, mut q.spare, q.cells.order)
+    q.first.clear()
+    q.second.clear()
+    let limit = count * PAIRS_EACH
+    q.first.reserve(limit)
+    q.second.reserve(limit)
+    let (nx, ny) = (q.cells.nx, q.cells.ny)
+    let wrapped = edges is .Wrap && nx >= 3 && ny >= 3
+    let size2 = size * size
+    for cy in 0..ny {
+        for cx in 0..nx {
+            let home = cy * nx + cx
+            let (from, to) = (q.cells.start[home].to_u64(), q.cells.start[home + 1].to_u64())
+            if from == to { continue }
+            // Half the neighbourhood, so each pair is found once.
+            for step in 0..5 {
+                let (ox, oy) = FORWARD[step]
+                let (bx, by) = (cx.to_i64() + ox, cy.to_i64() + oy)
+                if bx < 0 || bx >= nx.to_i64() || by >= ny.to_i64() {
+                    if !wrapped { continue }
+                    bx = (bx + nx.to_i64()) % nx.to_i64()
+                    by = by % ny.to_i64()
+                }
+                let bucket = by.to_u64() * nx + bx.to_u64()
+                let (b0, b1) = (q.cells.start[bucket].to_u64(), q.cells.start[bucket + 1].to_u64())
+                for a in from..to {
+                    let (x, y) = (q.x[a], q.y[a])
+                    for b in if step == 0 { a + 1 } else { b0 }..b1 {
+                        let (dx, dy) = q.gap(b, x, y, wrapped, box)
+                        if dx * dx + dy * dy < size2 && q.first.len() < limit {
+                            q.first.push(a.to_u32())
+                            q.second.push(b.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    set_len(mut q.link, q.first.len() * 3, 0.0)
+}
+
+priv const FORWARD: [(i64, i64); 5] = [(0, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+
+/// The offset from `(x, y)` to drop `b`, the short way round when the world wraps.
+@inline(always)
+priv fn Liquid.gap(q: Liquid, b: u64, x: f32, y: f32, wrapped: bool, box: Extent) -> (f32, f32) {
+    let (dx, dy) = (q.x[b] - x, q.y[b] - y)
+    if !wrapped { return (dx, dy) }
+    if dx > box.width * 0.5 { dx -= box.width } else if dx < box.width * -0.5 { dx += box.width }
+    if dy > box.height * 0.5 { dy -= box.height } else if dy < box.height * -0.5 { dy += box.height }
+    (dx, dy)
+}
+
+/// Measures every pair afresh and sums each drop's crowding.
+@overflow(wrap)
+priv fn Liquid.measure(mut q: Liquid, size: f32, wrapped: bool, box: Extent) {
+    std.slice.fill(mut q.crowd.view_of_mut(), 0.0)
+    std.slice.fill(mut q.close.view_of_mut(), 0.0)
+    let per = 1.0 / size
+    for k in 0..q.first.len() {
+        let (a, b) = (q.first[k].to_u64(), q.second[k].to_u64())
+        let (dx, dy) = q.gap(b, q.x[a], q.y[a], wrapped, box)
+        let d2 = dx * dx + dy * dy
+        let d = d2.sqrt()
+        let near = 1.0 - d * per
+        if near <= 0.0 {
+            q.link[k * 3 + 2] = 0.0
+            continue
+        }
+        if d > 0.000001 {
+            q.link[k * 3] = dx / d
+            q.link[k * 3 + 1] = dy / d
+        } else {
+            // Two drops on one spot: part them along any fixed direction.
+            q.link[k * 3] = 0.6
+            q.link[k * 3 + 1] = 0.8
+        }
+        q.link[k * 3 + 2] = near
+        let n2 = near * near
+        q.crowd[a] += n2
+        q.crowd[b] += n2
+        q.close[a] += n2 * near
+        q.close[b] += n2 * near
+    }
+}
+
+/// Pairwise friction: `thickness` shares velocity between neighbours, `damping` eats head-on hits.
+@overflow(wrap)
+priv fn Liquid.rub(mut q: Liquid, thickness: f32, damping: f32) {
+    let share = thickness * 0.09
+    let hit = damping * 0.35
+    for k in 0..q.first.len() {
+        let near = q.link[k * 3 + 2]
+        if near <= 0.0 { continue }
+        let (a, b) = (q.first[k].to_u64(), q.second[k].to_u64())
+        let (dvx, dvy) = (q.vx[a] - q.vx[b], q.vy[a] - q.vy[b])
+        let (ix, iy) = (dvx * share * near * 2.0, dvy * share * near * 2.0)
+        let (nx, ny) = (q.link[k * 3], q.link[k * 3 + 1])
+        let inward = dvx * nx + dvy * ny
+        if inward > 0.0 {
+            let j = (inward * hit * near).min(inward * 0.5)
+            ix += nx * j
+            iy += ny * j
+        }
+        q.vx[a] -= ix
+        q.vy[a] -= iy
+        q.vx[b] += ix
+        q.vy[b] += iy
+    }
+}
+
+/// Moves pairs apart or together towards the target density.
+@overflow(wrap)
+priv fn Liquid.relax(mut q: Liquid, r: LiquidRules, h: f32) {
+    let pace = h * 120.0
+    let gain = r.size * (pace * pace).min(2.5)
+    let stiff = r.stiffness * 0.11 * gain
+    let near_push = r.near * 0.24 * gain
+    let count = q.len()
+    set_len(mut q.press, count, 0.0)
+    for i in 0..count {
+        let over = q.crowd[i] - r.packing
+        // Below the target the pressure turns to cling, which has its own knob.
+        q.press[i] = if over > 0.0 { over * stiff } else { over * r.cling * 0.06 * gain }
+        q.close[i] *= near_push
+    }
+    let most = r.size * 0.25
+    for k in 0..q.first.len() {
+        let near = q.link[k * 3 + 2]
+        if near <= 0.0 { continue }
+        let (a, b) = (q.first[k].to_u64(), q.second[k].to_u64())
+        let push = ((q.press[a] + q.press[b]) * near + (q.close[a] + q.close[b]) * near * near) * 0.25
+        let m = push.clamp(-most, most)
+        let (mx, my) = (q.link[k * 3] * m, q.link[k * 3 + 1] * m)
+        q.x[a] -= mx
+        q.y[a] -= my
+        q.x[b] += mx
+        q.y[b] += my
+    }
+}
+
+/// Keeps a drop in the world after a move, and says whether it left through an open edge.
+priv fn Liquid.hold(mut q: Liquid, i: u64, r: LiquidRules, ink: Ink, box: Extent) -> bool {
+    let (x, y) = (q.x[i], q.y[i])
+    if !x.is_finite() || !y.is_finite() { return true }
+    match r.edges {
+        .Walls => {
+            let slow = 1.0 - r.grip
+            if x < 0.0 || x > box.width {
+                x = x.clamp(0.0, box.width)
+                q.was_x[i] = x + (q.x[i] - q.was_x[i]) * r.bounce
+                q.was_y[i] = y - (y - q.was_y[i]) * slow
+            }
+            if y < 0.0 || y > box.height {
+                y = y.clamp(0.0, box.height)
+                q.was_y[i] = y + (q.y[i] - q.was_y[i]) * r.bounce
+                q.was_x[i] = x - (x - q.was_x[i]) * slow
+            }
+        }
+        .Open => if x < -r.size || y < -r.size || x > box.width + r.size || y > box.height + r.size { return true },
+        .Wrap => {
+            let (wx, wy) = (wrap_into(x, box.width), wrap_into(y, box.height))
+            q.was_x[i] += wx - x
+            q.was_y[i] += wy - y
+            x = wx
+            y = wy
+        }
+    }
+    if ink.walled && ink.wall_at(x, y) > 0.35 {
+        let n = ink.way_out(x, y)
+        let step = box.width / ink.nx.to_f32() * 0.5
+        let (vx, vy) = (x - q.was_x[i], y - q.was_y[i])
+        let into = (vx * n.x + vy * n.y).min(0.0)
+        x = (x + n.x * step).clamp(0.0, box.width)
+        y = (y + n.y * step).clamp(0.0, box.height)
+        q.was_x[i] = x - (vx - n.x * into * (1.0 + r.bounce)) * (1.0 - r.grip)
+        q.was_y[i] = y - (vy - n.y * into * (1.0 + r.bounce)) * (1.0 - r.grip)
+    }
+    q.x[i] = x
+    q.y[i] = y
+    false
+}
+
+pub fn Liquid.step(
+    mut q: Liquid, r: LiquidRules, field: Field, strokes: [Stroke], mut ink: Ink, inky: bool, ramp: [f32], box: Extent,
+) {
+    if q.len() == 0 { return }
+    let h = r.dt / r.steps.to_f32()
+    if h <= 0.0 { return }
+    let feels = !field.calm && r.field > 0.0
+    let touched = strokes.any({ t => !t.ink_only })
+    let follow = if inky { 1.0 - keep(r.carry, h) } else { 0.0 }
+    // Nothing may cross a whole drop in one step, or it would tunnel through its neighbours.
+    let top = r.size * 0.9 / h
+    for _ in 0..r.steps {
+        q.pair_up(r.size, r.edges, box)
+        let wrapped = r.edges is .Wrap && q.cells.nx >= 3 && q.cells.ny >= 3
+        if r.thickness > 0.0 || r.damping > 0.0 {
+            q.measure(r.size, wrapped, box)
+            q.rub(r.thickness, r.damping)
+        }
+        for i in 0..q.len() {
+            let (x, y) = (q.x[i], q.y[i])
+            let v = Vec2 { x: q.vx[i] + r.gravity.x * h, y: q.vy[i] + r.gravity.y * h }
+            if feels {
+                let a = field.at(x, y)
+                v = Vec2 { x: v.x + a.x * r.field * h, y: v.y + a.y * r.field * h }
+            }
+            if follow > 0.0 {
+                let flow = ink.velocity(x, y)
+                v = Vec2 { x: v.x + (flow.x - v.x) * follow, y: v.y + (flow.y - v.y) * follow }
+            }
+            if touched {
+                for t in strokes {
+                    if !t.ink_only { v = t.sway(x, y, v, h) }
+                }
+            }
+            q.was_x[i] = x
+            q.was_y[i] = y
+            q.x[i] = x + v.x.clamp(-top, top) * h
+            q.y[i] = y + v.y.clamp(-top, top) * h
+        }
+        q.measure(r.size, wrapped, box)
+        q.relax(r, h)
+        let i: u64 = 0
+        while i < q.len() {
+            let gone = q.hold(i, r, ink, box) || (touched && strokes.any({ t => t.erases(q.x[i], q.y[i]) }))
+            if gone {
+                q.remove(i)
+                continue
+            }
+            q.vx[i] = (q.x[i] - q.was_x[i]) / h
+            q.vy[i] = (q.y[i] - q.was_y[i]) / h
+            i += 1
+        }
+    }
+    if !inky { return }
+    let stir = (r.stir * r.dt * 9.0).min(1.0)
+    let paint = (r.ink * r.dt * 4.0).min(1.0)
+    if stir == 0.0 && paint == 0.0 { return }
+    for i in 0..q.len() {
+        if stir > 0.0 { ink.nudge(q.x[i], q.y[i], Vec2 { x: q.vx[i], y: q.vy[i] }, stir) }
+        if paint > 0.0 { ink.dab(q.x[i], q.y[i], ramp_at(ramp, q.tone[i]), paint) }
+    }
+}
