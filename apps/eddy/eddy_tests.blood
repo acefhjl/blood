@@ -6,6 +6,11 @@ priv fn world_from(code: str) -> World {
     w
 }
 
+/// A whole step, share by share, the way the page runs it.
+priv fn World.step(mut w: World, seconds: f32) {
+    for share in 0..4 { w.step_share(std.arena.Ordinal.of(share), seconds) }
+}
+
 priv fn play(mut w: World, frames: u64) {
     for _ in 0..frames { w.step(1.0 / 60.0) }
 }
@@ -297,4 +302,11 @@ test "asking for a huge ink grid is capped" {
     assert(w.ink.nx == 8 || w.ink.dye_width() > 0)
     w.step(0.0)
     assert(w.ink.dye_width() * w.ink.dye_height() < 700_000)
+}
+
+test "easing the load never changes how many particles were asked for" {
+    let w = world_from("eddy1 ink_on=0 sparks_on=1 spark_count=9000 spark_forever=1")
+    w.ease = 1.0
+    play(mut w, 3)
+    std.r#test.assert_msg(w.sparks.len() == 9000, "${w.sparks.len()} particles")
 }

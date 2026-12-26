@@ -28,12 +28,14 @@ pub fn resize(handle: u64, width: f32, height: f32) {
     w.resize(width, height)
 }
 
+/// Runs share 0 to 3 of a step, in order: forces, ink, sparks, liquid. The host calls them one by
+/// one so it can time them.
 @export("eddy_step")
-pub fn step(handle: u64, seconds: f32, ease: f32) {
+pub fn step(handle: u64, share: u32, seconds: f32, ease: f32) {
     let .Some(w) = std.hot.try_box_take<World>(handle) else { return }
     defer { std.hot.box_put<World>(handle, move w) }
     w.ease = if ease.is_finite() { ease.clamp(0.0, 1.0) } else { 0.0 }
-    w.step(seconds)
+    if share < 4 { w.step_share(std.arena.Ordinal.of(share.to_u64()), seconds) }
 }
 
 /// `phase` 0 is a finger down or moving, 1 is a finger lifted. Coordinates are screen shares.

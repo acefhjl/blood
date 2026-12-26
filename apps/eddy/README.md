@@ -1,15 +1,15 @@
 # eddy
 
-A touch playground for flowing ink, liquid and particle swarms. The simulation is Blood compiled to
+A touch playground for particles, liquid and flowing ink. The simulation is Blood compiled to
 WebAssembly; the page around it draws the result with WebGL 2 and builds its controls from a table
 the simulation hands over.
 
 Three layers share one force field and can push each other:
 
-- **Ink**: an incompressible fluid on a grid, carrying colour and heat.
+- **Particles**: up to 100,000 of them, free, flocking, or following attraction rules between
+  kinds. The code and the setting keys call them sparks, because liquid is made of particles too.
 - **Liquid**: up to 9,000 drops that keep a target density, drawn as one skin.
-- **Sparks**: up to 100,000 free particles, optionally flocking or following attraction rules
-  between kinds.
+- **Ink**: an incompressible fluid on a grid, carrying colour and heat.
 
 ## Build
 
@@ -33,7 +33,7 @@ WebGL 2 (iOS 16.4 or later).
 | `code.blood`, `presets.blood` | Setups as one line of text, the built-in ones, and Surprise |
 | `wire.blood` | The `eddy_*` exports the page calls |
 | `main.blood` | The packer |
-| `web/` | The page: drawing, controls, input |
+| `web/` | The page: drawing, controls, input. `meter.js` is the frame counter and Performance page |
 
 To add a setting, add a variant to `Knob` and a row to `KNOBS` at the same place, then read it with
 `w.dial(.Name)`. The page picks it up by itself.

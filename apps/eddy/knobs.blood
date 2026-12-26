@@ -43,7 +43,7 @@ pub const KNOB_COUNT: u64 = 138
 @derive(Copy, Eq, std.arena.Ordinal)
 pub enum Group { World, Touch, Ink, Sparks, Swarm, Liquid, Colour, Picture, Quality }
 
-pub const GROUP_NAMES: [str; 9] = ["World", "Touch", "Ink", "Sparks", "Swarm", "Liquid", "Colour", "Picture", "Quality"]
+pub const GROUP_NAMES: [str; 9] = ["World", "Touch", "Ink", "Particles", "Swarm", "Liquid", "Colour", "Picture", "Performance"]
 
 /// How the host draws a knob: a slider, a whole-number slider, a switch, a list, a colour well
 /// (`0xRRGGBB`, exact in `f32`) or a direction in degrees with 0 pointing down.
@@ -96,7 +96,7 @@ priv fn angle(knob: Knob, group: Group, move section: str, move key: str, move l
 
 pub const KNOBS: [KnobSpec; 138] = [
     slide(.Speed, .World, "Time", "speed", "Time speed", 0.0, 3.0, 1.0, "How fast everything moves. 0 freezes it."),
-    slide(.Gravity, .World, "Gravity", "gravity", "Gravity", 0.0, 5.0, 1.0, "Pull on sparks, liquid and heavy ink."),
+    slide(.Gravity, .World, "Gravity", "gravity", "Gravity", 0.0, 5.0, 1.0, "Pull on particles, liquid and heavy ink."),
     angle(.GravityAngle, .World, "Gravity", "gravity_angle", "Gravity direction", 0.0, "0 is down, 90 is left, 180 is up."),
     toggle(.Tilt, .World, "Gravity", "tilt", "Tilt the phone", 0.0, "Gravity follows how you hold the phone. Needs Safari."),
     slide(.Wind, .World, "Wind", "wind", "Wind", 0.0, 4.0, 0.0, "Steady push across the whole screen."),
@@ -114,7 +114,7 @@ pub const KNOBS: [KnobSpec; 138] = [
     slide(.TouchForce, .Touch, "Finger", "touch_force", "Finger strength", 0.0, 5.0, 1.0, "How hard every tool pushes."),
     slide(.TouchInk, .Touch, "Leaves behind", "touch_ink", "Ink from finger", 0.0, 4.0, 1.0, "Colour left in the ink as you drag."),
     slide(.TouchHeat, .Touch, "Leaves behind", "touch_heat", "Heat from finger", 0.0, 4.0, 0.0, "Warms the ink so it rises."),
-    slide(.TouchSparks, .Touch, "Leaves behind", "touch_sparks", "Sparks from Pour", 0.0, 4.0, 1.0, "How many sparks the Pour tool throws."),
+    slide(.TouchSparks, .Touch, "Leaves behind", "touch_sparks", "Particles from Pour", 0.0, 4.0, 1.0, "How many particles the Pour tool throws."),
     slide(.TouchLiquid, .Touch, "Leaves behind", "touch_liquid", "Liquid from Pour", 0.0, 4.0, 1.0, "How much liquid the Pour tool adds."),
     list(.TouchColour, .Touch, "Colour", "touch_colour", "Finger colour", 3.0, 0.0, "Cycle,Each finger,Direction,Fixed", "Where on the palette your colour comes from."),
     slide(.TouchHue, .Touch, "Colour", "touch_hue", "Fixed colour", 0.0, 1.0, 0.7, "Palette position used by Fixed."),
@@ -148,46 +148,46 @@ pub const KNOBS: [KnobSpec; 138] = [
     slide(.InkContours, .Ink, "Look", "ink_contours", "Contour lines", 0.0, 1.0, 0.0, "Draws map-like lines through the ink."),
     whole(.InkBands, .Ink, "Look", "ink_bands", "Colour steps", 0.0, 16.0, 0.0, "Flattens colour into this many steps. 0 is smooth."),
 
-    toggle(.SparksOn, .Sparks, "Supply", "sparks_on", "Sparks on", 0.0, "Free particles that ride the forces."),
-    KnobSpec { knob: .SparkCount, group: .Sparks, section: "Supply", key: "spark_count", label: "How many", kind: .Whole, low: 0.0, high: 100000.0, start: 16000.0, options: "", help: "Particles alive at once.", curve: 2.0 },
-    list(.SparkSpawn, .Sparks, "Supply", "spark_spawn", "Appear", 5.0, 0.0, "Everywhere,Centre,Ring,Top,Bottom,Only when poured", "Where new sparks are born."),
+    toggle(.SparksOn, .Sparks, "Supply", "sparks_on", "Particles on", 0.0, "Free particles that ride the forces."),
+    KnobSpec { knob: .SparkCount, group: .Sparks, section: "Supply", key: "spark_count", label: "Particle count", kind: .Whole, low: 0.0, high: 100000.0, start: 16000.0, options: "", help: "Particles alive at once.", curve: 2.0 },
+    list(.SparkSpawn, .Sparks, "Supply", "spark_spawn", "Appear", 5.0, 0.0, "Everywhere,Centre,Ring,Top,Bottom,Only when poured", "Where new particles are born."),
     slide(.SparkSpread, .Sparks, "Supply", "spark_spread", "Birth area", 0.0, 1.0, 0.35, "Size of the birth area for Centre, Ring, Top and Bottom."),
-    fine(.SparkLife, .Sparks, "Supply", "spark_life", "Lifetime", 0.1, 30.0, 6.0, "Seconds before a spark is reborn."),
-    toggle(.SparkForever, .Sparks, "Supply", "spark_forever", "Live forever", 0.0, "Sparks never fade or respawn."),
+    fine(.SparkLife, .Sparks, "Supply", "spark_life", "Lifetime", 0.1, 30.0, 6.0, "Seconds before a particle is reborn."),
+    toggle(.SparkForever, .Sparks, "Supply", "spark_forever", "Live forever", 0.0, "Particles never fade or respawn."),
     fine(.SparkLaunch, .Sparks, "Supply", "spark_launch", "Launch speed", 0.0, 4.0, 0.1, "Speed at birth, in a random direction."),
     slide(.SparkWeight, .Sparks, "Motion", "spark_weight", "Weight", -4.0, 4.0, 0.0, "Response to gravity. Below 0 floats."),
-    fine(.SparkDrag, .Sparks, "Motion", "spark_drag", "Air drag", 0.0, 12.0, 1.0, "Slows sparks down."),
-    fine(.SparkCarry, .Sparks, "Motion", "spark_carry", "Carried by ink", 0.0, 30.0, 6.0, "How tightly sparks follow the flow."),
+    fine(.SparkDrag, .Sparks, "Motion", "spark_drag", "Air drag", 0.0, 12.0, 1.0, "Slows particles down."),
+    fine(.SparkCarry, .Sparks, "Motion", "spark_carry", "Carried by ink", 0.0, 30.0, 6.0, "How tightly particles follow the flow."),
     slide(.SparkField, .Sparks, "Motion", "spark_field", "Feels forces", 0.0, 4.0, 1.0, "Response to wind, turbulence, magnets and spin."),
-    fine(.SparkHome, .Sparks, "Motion", "spark_home", "Pull home", 0.0, 60.0, 0.0, "A spring back to where each spark was born."),
+    fine(.SparkHome, .Sparks, "Motion", "spark_home", "Pull home", 0.0, 60.0, 0.0, "A spring back to where each particle was born."),
     fine(.SparkJitter, .Sparks, "Motion", "spark_jitter", "Jitter", 0.0, 8.0, 0.0, "Random kicks."),
     slide(.SparkBounce, .Sparks, "Motion", "spark_bounce", "Bounce", 0.0, 1.0, 0.6, "Speed kept after hitting a wall."),
     fine(.SparkLimit, .Sparks, "Motion", "spark_limit", "Top speed", 0.05, 12.0, 6.0, "Nothing goes faster than this."),
-    slide(.SparkStir, .Sparks, "Trades with ink", "spark_stir", "Stirs the ink", 0.0, 4.0, 0.0, "Moving sparks drag the ink along."),
-    slide(.SparkInk, .Sparks, "Trades with ink", "spark_ink", "Leaves ink", 0.0, 4.0, 0.0, "Sparks paint as they go."),
+    slide(.SparkStir, .Sparks, "Trades with ink", "spark_stir", "Stirs the ink", 0.0, 4.0, 0.0, "Moving particles drag the ink along."),
+    slide(.SparkInk, .Sparks, "Trades with ink", "spark_ink", "Leaves ink", 0.0, 4.0, 0.0, "Particles paint as they go."),
     list(.SparkColour, .Sparks, "Look", "spark_colour", "Colour by", 5.0, 0.0, "Speed,Age,Direction,Kind,Position,Random", "What the palette is mapped to."),
-    fine(.SparkRange, .Sparks, "Look", "spark_range", "Colour range", 0.05, 6.0, 1.0, "Stretches the palette over the sparks."),
+    fine(.SparkRange, .Sparks, "Look", "spark_range", "Colour range", 0.05, 6.0, 1.0, "Stretches the palette over the particles."),
     fine(.SparkSize, .Sparks, "Look", "spark_size", "Size", 0.3, 40.0, 2.2, "Size on screen, in points."),
-    slide(.SparkVary, .Sparks, "Look", "spark_vary", "Size variety", 0.0, 1.0, 0.4, "Mixes small and large sparks."),
-    list(.SparkShape, .Sparks, "Look", "spark_shape", "Shape", 4.0, 0.0, "Dot,Soft glow,Ring,Square,Star", "What each spark is drawn as."),
-    fine(.SparkStretch, .Sparks, "Look", "spark_stretch", "Streak", 0.0, 4.0, 0.3, "Stretches sparks along their motion."),
+    slide(.SparkVary, .Sparks, "Look", "spark_vary", "Size variety", 0.0, 1.0, 0.4, "Mixes small and large particles."),
+    list(.SparkShape, .Sparks, "Look", "spark_shape", "Shape", 4.0, 0.0, "Dot,Soft glow,Ring,Square,Star", "What each particle is drawn as."),
+    fine(.SparkStretch, .Sparks, "Look", "spark_stretch", "Streak", 0.0, 4.0, 0.3, "Stretches particles along their motion."),
     fine(.SparkOpacity, .Sparks, "Look", "spark_opacity", "Opacity", 0.0, 1.0, 0.8, "See-through to solid."),
-    slide(.SparkTrails, .Sparks, "Look", "spark_trails", "Trails", 0.0, 1.0, 0.0, "How long sparks linger behind themselves."),
+    slide(.SparkTrails, .Sparks, "Look", "spark_trails", "Trails", 0.0, 1.0, 0.0, "How long particles linger behind themselves."),
     list(.SparkBlend, .Sparks, "Look", "spark_blend", "Blending", 1.0, 0.0, "Light,Paint", "Light adds up and glows, paint covers."),
 
-    toggle(.SwarmOn, .Swarm, "Neighbours", "swarm_on", "Swarm on", 0.0, "Sparks notice each other. Needs Sparks on."),
-    fine(.SwarmRange, .Swarm, "Neighbours", "swarm_range", "Sight", 0.01, 0.25, 0.06, "How far each spark can see."),
+    toggle(.SwarmOn, .Swarm, "Neighbours", "swarm_on", "Swarm on", 0.0, "Particles notice each other. Needs Particles on."),
+    fine(.SwarmRange, .Swarm, "Neighbours", "swarm_range", "Sight", 0.01, 0.25, 0.06, "How far each particle can see."),
     fine(.SwarmSpace, .Swarm, "Flocking", "swarm_space", "Personal space", 0.0, 10.0, 1.5, "Pushes close neighbours apart."),
     fine(.SwarmFlock, .Swarm, "Flocking", "swarm_flock", "Follow", 0.0, 10.0, 0.0, "Matches the heading of neighbours."),
     slide(.SwarmGather, .Swarm, "Flocking", "swarm_gather", "Gather", -5.0, 5.0, 0.0, "Steers to the middle of the neighbours."),
     fine(.SwarmRules, .Swarm, "Kinds", "swarm_rules", "Attraction rules", 0.0, 10.0, 0.0, "Each kind likes some kinds and avoids others."),
-    whole(.SwarmKinds, .Swarm, "Kinds", "swarm_kinds", "Kinds", 1.0, 8.0, 4.0, "How many different kinds of spark."),
+    whole(.SwarmKinds, .Swarm, "Kinds", "swarm_kinds", "Kinds", 1.0, 8.0, 4.0, "How many different kinds of particle."),
     whole(.SwarmSeed, .Swarm, "Kinds", "swarm_seed", "Rule set", 0.0, 999.0, 7.0, "Every number is a different set of rules."),
     slide(.SwarmCore, .Swarm, "Kinds", "swarm_core", "Core size", 0.05, 0.8, 0.3, "Inside this share of sight, rules always repel."),
     whole(.SwarmLimit, .Swarm, "Neighbours", "swarm_limit", "Most neighbours", 4.0, 96.0, 32.0, "Fewer is faster, more is smoother."),
 
     toggle(.LiquidOn, .Liquid, "Supply", "liquid_on", "Liquid on", 0.0, "Heavy liquid that splashes and pools."),
-    KnobSpec { knob: .LiquidCount, group: .Liquid, section: "Supply", key: "liquid_count", label: "How much", kind: .Whole, low: 0.0, high: 9000.0, start: 2600.0, options: "", help: "Drops poured in at the start. Pour adds more.", curve: 1.4 },
+    KnobSpec { knob: .LiquidCount, group: .Liquid, section: "Supply", key: "liquid_count", label: "Drop count", kind: .Whole, low: 0.0, high: 9000.0, start: 2600.0, options: "", help: "Drops poured in at the start. Pour adds more.", curve: 1.4 },
     fine(.LiquidSize, .Liquid, "Body", "liquid_size", "Drop size", 0.016, 0.09, 0.036, "Bigger drops fill more space with fewer particles."),
     fine(.LiquidPacking, .Liquid, "Body", "liquid_packing", "Packing", 0.8, 8.0, 2.6, "How tightly drops sit together."),
     fine(.LiquidStiffness, .Liquid, "Body", "liquid_stiffness", "Stiffness", 0.0, 1.0, 0.35, "Low squashes like foam, high resists like water."),
@@ -240,7 +240,7 @@ pub const KNOBS: [KnobSpec; 138] = [
     whole(.InkFine, .Quality, "Ink", "ink_fine", "Colour detail", 1.0, 5.0, 3.0, "Colour cells per flow cell. Higher is crisper and slower."),
     whole(.Precision, .Quality, "Ink", "precision", "Solver passes", 2.0, 80.0, 18.0, "More passes swirl more and leak less."),
     slide(.RenderScale, .Quality, "Picture", "render_scale", "Picture sharpness", 0.3, 1.0, 0.75, "Share of the full screen resolution."),
-    toggle(.AutoQuality, .Quality, "Picture", "auto_quality", "Keep it smooth", 1.0, "Lowers detail when frames run slow."),
+    toggle(.AutoQuality, .Quality, "Picture", "auto_quality", "Keep it smooth", 1.0, "Lowers detail when frames run slow. Never touches your particle count."),
 ]
 
 /// Sources a knob can be driven by. `Drift` is smooth noise, `Steps` jumps to a new value each

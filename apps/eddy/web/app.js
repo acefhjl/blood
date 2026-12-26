@@ -1,7 +1,8 @@
 // The page: fingers in, frames out.
 
 const PROP_KEYS = ['kind', 'x', 'y', 'power', 'size', 'angle', 'spread', 'tone', 'heat']
-const KEEP = 'eddy.now', SAVED = 'eddy.saved', WILD = 'eddy.wild'
+const KEEP = 'eddy.now', SAVED = 'eddy.saved', WILD = 'eddy.wild', OPENING = 'eddy.opening', COUNTER = 'eddy.counter'
+const LAYERS = { Particles: 'sparks_on', Liquid: 'liquid_on', Ink: 'ink_on' }, SWITCHES = { ...LAYERS, Swarm: 'swarm_on' }
 const memory = {
   get(key) { try { return localStorage.getItem(key) } catch { return null } },
   set(key, value) { try { localStorage.setItem(key, value) } catch { /* private browsing: nothing to keep it in */ } },
@@ -10,7 +11,7 @@ const capability = async name => { try { return await window.claude?.use?.(name)
 
 const app = {
   playing: null, paused: false, tool: 0, chosen: -1, wildness: Math.min(Math.max(parseFloat(memory.get(WILD)) || .35, .05), 1),
-  saved: [], rows: [], past: [], future: [], tab: 0, page: null, ease: 0, crashes: [], live: {}, fps: 60,
+  saved: [], rows: [], past: [], future: [], tab: 0, page: null, ease: 0, crashes: [], live: {}, meter: new Meter(),
 
   async begin() {
     this.stage = $('stage')
@@ -24,18 +25,24 @@ const app = {
     this.stage.addEventListener('webglcontextrestored', () => this.picture.open())
     try { this.saved = (JSON.parse(memory.get(SAVED)) || []).filter(s => typeof s?.name === 'string' && typeof s?.code === 'string') } catch { this.saved = [] }
     this.engine.open(this.stage.clientWidth, this.stage.clientHeight)
-    const before = window.claude?.hot?.data?.code || memory.get(KEEP)
-    if (before && this.engine.writeCode(before, false)) this.engine.code.eddy_clear(this.engine.world, true)
-    else { this.playing = this.schema.presets[0].name; this.engine.code.eddy_preset(this.engine.world, 0) }
+    // Everyone sees the opening preset once, also when it changes; their own last look stays an Undo away.
+    const opening = this.schema.presets[0].name, now = window.claude?.hot?.data?.code, before = now || memory.get(KEEP)
+    const known = before && this.engine.writeCode(before, false), seen = now || memory.get(OPENING) === opening
+    if (known) this.engine.code.eddy_clear(this.engine.world, true)
+    if (known && !seen) this.past.push(this.code())
+    if (!known || !seen) { this.playing = opening; this.engine.code.eddy_preset(this.engine.world, 0) }
+    memory.set(OPENING, opening)
     this.sync()
     new ResizeObserver(() => this.engine.code.eddy_resize(this.engine.world, this.stage.clientWidth, this.stage.clientHeight)).observe(this.stage)
     this.controls()
+    this.arrows()
     this.fingers()
     try { window.claude?.hot?.snapshot?.(() => ({ code: this.code() })) } catch { /* not inside claude.ai */ }
-    document.addEventListener('visibilitychange', () => { if (document.hidden) this.keep() })
+    document.addEventListener('visibilitychange', () => { if (document.hidden) this.keep(); else this.woken = true })
     setInterval(() => this.keep(), 4000)
-    if (!this.resume() && !memory.get(KEEP)) this.say('Drag anywhere to stir')
-    this.last = performance.now()
+    if (known && !seen) this.say('Particles first now. Undo brings your last look back')
+    else if (!this.resume() && !before) this.say('Drag through the particles')
+    this.began = this.last = performance.now()
     requestAnimationFrame(t => this.frame(t))
   },
 
@@ -43,19 +50,32 @@ const app = {
 
   frame(t) {
     requestAnimationFrame(next => this.frame(next))
-    const seconds = Math.min((t - this.last) / 1000, .25)
+    const gap = t - this.last, seconds = Math.min(gap / 1000, .25), took = []
     this.last = t
     if (document.hidden || seconds <= 0) return
     const start = performance.now()
+    let mark = start
+    const lap = () => { const now = performance.now(); took.push(now - mark); mark = now }
     try {
-      this.engine.code.eddy_step(this.engine.world, this.paused ? 0 : seconds, this.ease)
+      for (let share = 0; share < 4; share++) { this.engine.code.eddy_step(this.engine.world, share, this.paused ? 0 : seconds, this.ease); lap() }
       this.readKnobs()
-      const info = this.engine.info()
-      this.picture.draw(this.engine, this.live, info, this.ease, seconds)
+      this.info = this.engine.info()
+      this.picture.draw(this.engine, this.live, this.info, this.ease, seconds)
+      lap()
       if (this.shoot) { const take = this.shoot; this.shoot = null; this.stage.toBlob(take, 'image/png') }
       this.good = true
     } catch (error) { return this.recover(error) }
     this.govern(seconds, performance.now() - start)
+    // Starting up and coming back to the page are not the simulation's speed.
+    if (this.woken || t < this.began + 1000) this.woken = false
+    else this.meter.note(gap, took)
+    if (t - (this.counted || 0) > 400) {
+      this.counted = t
+      const { sparks, drops } = this.picture.shown
+      $('rate').textContent = Math.round(this.meter.fps()) || '\u2013'
+      $('tally').textContent = (sparks + drops).toLocaleString()
+      if (this.showMeter) this.showMeter()
+    }
     if (this.page === 'settings' && (this.beat = (this.beat | 0) + 1) % 3 === 0) {
       for (const row of this.rows) row.live(this.live[this.schema.knobs[row.i].key], this.knobs[row.i].wave > 0)
     }
@@ -66,7 +86,6 @@ const app = {
   govern(seconds, busy) {
     this.pace = (this.pace || .0167) * .93 + seconds * .07
     this.busy = (this.busy || 6) * .93 + busy * .07
-    this.fps = 1 / this.pace
     const now = this.last
     if (!this.live.auto_quality) { this.ease = 0; return }
     if (now - (this.eased || 0) < 1400) return
@@ -128,6 +147,7 @@ const app = {
     this.lastCode = this.code()
     this.tint()
     this.marks()
+    this.layers()
   },
 
   knob(i) { return this.knobs[i] },
@@ -326,6 +346,8 @@ const app = {
     $('open-presets').onclick = () => this.open('presets')
     $('open-settings').onclick = () => this.open('settings')
     $('close').onclick = () => this.open(null)
+    $('fps').hidden = memory.get(COUNTER) === 'off'
+    $('fps').onclick = () => { this.tab = this.tabNames().indexOf('Performance'); this.open('settings'); $('body').scrollTop = 0; $('tabs').children[this.tab].scrollIntoView({ inline: 'center', block: 'nearest' }) }
     $('find').onclick = () => { this.finding = this.finding === undefined ? '' : undefined; this.refresh(); if (this.finding !== undefined) $('search').focus() }
     this.grip()
     addEventListener('keydown', e => {
@@ -337,12 +359,15 @@ const app = {
 
   open(page) {
     this.page = page
+    this.showMeter = null
     this.finding = undefined
     $('low').classList.toggle('open', !!page)
     $('sheet').hidden = !page
     $('open-presets').setAttribute('aria-expanded', page === 'presets')
     $('open-settings').setAttribute('aria-expanded', page === 'settings')
     this.refresh()
+    // Coming back to a page keeps its place; the other page starts at its top.
+    if (page && page !== this.lastPage) { this.lastPage = page; $('body').scrollTop = 0 }
     this.marks()
   },
 
@@ -362,11 +387,14 @@ const app = {
     handle.addEventListener('pointercancel', end)
   },
 
-  tabNames() { return [...this.schema.groups.slice(0, 2), 'Objects', ...this.schema.groups.slice(2)] },
+  tabNames() {
+    const [world, touch, ink, particles, swarm, liquid, ...rest] = this.schema.groups
+    return [particles, swarm, liquid, ink, world, touch, 'Objects', ...rest]
+  },
   tabName() { return this.finding !== undefined ? 'Search' : this.tabNames()[this.tab] },
 
   tabs() {
-    const box = $('tabs'), layers = { Ink: 'ink_on', Sparks: 'sparks_on', Swarm: 'swarm_on', Liquid: 'liquid_on' }
+    const box = $('tabs')
     $('find').hidden = this.page !== 'settings'
     $('find').setAttribute('aria-pressed', this.finding !== undefined)
     if (this.page !== 'settings') return box.replaceChildren(el('button', { type: 'button', role: 'tab', 'aria-selected': true, text: 'Presets' }))
@@ -375,7 +403,7 @@ const app = {
       return
     }
     const scroll = box.scrollLeft
-    box.replaceChildren(...this.tabNames().map((name, n) => el('button', { type: 'button', role: 'tab', 'aria-selected': n === this.tab, class: layers[name] && this.value(layers[name]) > .5 ? 'live' : '', text: name, onclick: e => {
+    box.replaceChildren(...this.tabNames().map((name, n) => el('button', { type: 'button', role: 'tab', 'aria-selected': n === this.tab, class: SWITCHES[name] && this.value(SWITCHES[name]) > .5 ? 'live' : '', text: name, onclick: e => {
       this.tab = n
       this.tabs()
       this.fillBody()
@@ -397,6 +425,7 @@ const app = {
   fillBody() {
     const body = $('body')
     this.rows = []
+    this.showMeter = null
     body.replaceChildren()
     if (this.page === 'presets') return presetsPage(this, body)
     const name = this.tabName()
@@ -413,8 +442,8 @@ const app = {
       list = all.filter(k => k.group === this.schema.groups.indexOf(name))
       heading = k => k.section
     }
-    if (name === 'Quality') body.append(el('p', { text: `Running at ${Math.round(this.fps)} frames a second${this.ease ? ', with detail eased back to keep up' : ''}.` }))
-    if (name === 'Swarm' && this.value('sparks_on') < .5) body.append(el('p', { text: 'Swarm rules work on sparks, and sparks are off.' }))
+    if (name === 'Performance') meterPage(this, body)
+    if (name === 'Swarm' && this.value('sparks_on') < .5) body.append(el('p', { text: 'Swarm rules work on particles, and particles are off.' }))
     const sections = new Map()
     for (const k of list) { const h = heading(k); sections.has(h) ? sections.get(h).push(k) : sections.set(h, [k]) }
     for (const [title, knobs] of sections) {
@@ -427,19 +456,51 @@ const app = {
       this.sync()
       this.refresh()
     } })))
+    if (name === 'Performance') {
+      const counter = el('button', { class: 'plain', type: 'button', role: 'switch', 'aria-checked': !$('fps').hidden, onclick: () => { this.count($('fps').hidden); counter.setAttribute('aria-checked', !$('fps').hidden) } }, el('span', { text: 'FPS and particle count on the main screen' }), el('span', { class: 'toggle' }))
+      const report = el('textarea', { id: 'report', readonly: '', 'aria-label': 'Performance report', hidden: '' })
+      body.append(el('h2', { text: 'Counter and report' }), el('div', { class: 'knob' }, el('div', { class: 'row' }, counter)), report, el('div', { class: 'line' },
+        el('button', { class: 'wide', type: 'button', text: 'Copy report', onclick: () => { report.value = meterReport(this); report.hidden = false; this.copy(report) } }),
+        el('button', { class: 'wide', type: 'button', text: 'Start over', onclick: () => this.meter.clear() })))
+    }
     this.dim()
+  },
+
+  count(on) { $('fps').hidden = !on; memory.set(COUNTER, on ? 'on' : 'off') },
+
+  // Sets the quality knobs together; without values they go back to where they start.
+  setMode(mode) {
+    this.checkpoint()
+    for (const key of Object.keys(MODES.Faster)) this.setKnob(this.at[key], mode ? mode[key] : this.schema.knobs[this.at[key]].start)
+    this.ease = 0
+    this.meter.clear()
+    this.refresh()
   },
 
   swapRow(i, row) { this.rows = this.rows.map(r => r.i === i ? row : r) },
 
   // A layer that is off keeps its settings, shown faded.
   dim() {
-    const off = { Ink: 'ink_on', Sparks: 'sparks_on', Swarm: 'swarm_on', Liquid: 'liquid_on' }[this.tabName()]
+    const off = SWITCHES[this.tabName()]
     for (const row of this.rows) row.node.classList.toggle('off', !!off && this.value(off) < .5 && this.schema.knobs[row.i].key !== off)
+  },
+
+  // The three layers, one tap each on the main screen.
+  layers() {
+    $('layers').replaceChildren(...Object.entries(LAYERS).map(([name, key]) => {
+      const on = this.value(key) > .5
+      return el('button', { type: 'button', role: 'switch', 'aria-checked': on, text: name, onclick: () => {
+        this.checkpoint()
+        this.playing = null
+        this.setKnob(this.at[key], on ? 0 : 1)
+        this.switched(key, !on)
+      } })
+    }))
   },
 
   switched(key, on) {
     this.dim()
+    this.layers()
     if (key === 'tilt' && on) this.lean()
     if (key === 'swarm_on' && on && this.value('sparks_on') < .5) { this.setKnob(this.at.sparks_on, 1); this.refresh() }
   },

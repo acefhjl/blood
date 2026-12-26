@@ -508,8 +508,9 @@ class Picture {
     this.cover()
 
     // Sparks, straight in or through a slowly fading layer.
+    this.shown = { sparks: 0, drops: 0 }
     if (d.sparks_on) {
-      const count = world.count('sparks', Math.max(info.sparks, 1) * 6)
+      const count = this.shown.sparks = world.count('sparks', Math.max(info.sparks, 1) * 6)
       const trail = d.spark_trails > 0
       const keep = trail ? Math.pow(.5 + .497 * Math.pow(d.spark_trails, .35), Math.min(seconds * 60, 3)) : 0
       if (count) this.fill(this.sparks, world.seen, count)
@@ -544,7 +545,7 @@ class Picture {
 
     // Liquid: beads one by one, or a merged skin over a summed field.
     if (d.liquid_on && info.drops) {
-      const count = world.count('drops', info.drops * 5)
+      const count = this.shown.drops = world.count('drops', info.drops * 5)
       if (count) this.fill(this.drops, world.seen, count)
       const gap = d.liquid_size * Math.sqrt(Math.PI / (d.liquid_packing * 6))
       gl.enable(gl.BLEND)

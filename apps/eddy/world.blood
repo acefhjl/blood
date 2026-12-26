@@ -12,6 +12,10 @@ pub struct Finger {
     pub lifted: bool = false
 }
 
+/// One share of a step, so the host can time each layer. They run in this order.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Share { Forces, Ink, Sparks, Liquid }
+
 pub struct World {
     pub box: Extent
     /// What the person set.
@@ -28,7 +32,8 @@ pub struct World {
     pub ramp: Vec<f32> = []
     /// Goes up when `ramp` changes, so the host only uploads it then.
     pub ramp_version: u32 = 0
-    /// 0 runs at the chosen quality; 1 is as light as the governor may go.
+    /// 0 runs at the chosen quality; 1 is as light as the governor may go. It lowers detail only: how
+    /// many particles there are is the person's own choice.
     pub ease: f32 = 0.0
     pub time: f64 = 0.0
     priv field: Field = Field {}
@@ -40,6 +45,8 @@ pub struct World {
     priv sound: f32 = 0.0
     /// The liquid amount last poured in, so moving the knob pours or drains the difference.
     priv poured: u64 = 0
+    /// Seconds the running step covers; 0 while paused.
+    priv dt: f32 = 0.0
 }
 
 /// A world for a screen `width` by `height` in any unit; only the shape matters.
@@ -350,7 +357,7 @@ priv fn World.settle(mut w: World, dt: f32) {
     while fine > 1 && area * (fine * fine).to_f32() > INK_CELLS { fine -= 1 }
     w.ink.fit(w.box, detail, fine)
     w.field.fit(w.box)
-    let sparks = if w.is_on(.SparksOn) { (w.dial(.SparkCount) * (1.0 - 0.5 * ease)).to_u64() } else { 0 }
+    let sparks = if w.is_on(.SparksOn) { w.dial(.SparkCount).to_u64() } else { 0 }
     w.sparks.fit(sparks, w.spark_rules(dt), w.box, mut w.dice)
     let drops = if w.is_on(.LiquidOn) { w.dial(.LiquidCount).to_u64() } else { 0 }
     if drops != w.poured {
@@ -359,11 +366,24 @@ priv fn World.settle(mut w: World, dt: f32) {
     }
 }
 
-/// Moves the world on by `seconds` of real time. Long gaps are cut short rather than caught up.
-pub fn World.step(mut w: World, seconds: f32) {
+/// Runs one share of a step. `seconds` of real time only matter to `Forces`, which starts the step;
+/// long gaps are cut short rather than caught up.
+pub fn World.step_share(mut w: World, share: Share, seconds: f32) {
+    if share is .Forces { return w.step_forces(seconds) }
+    if w.dt < 0.00001 { return }
+    match share {
+        .Forces => {}
+        .Ink => w.step_ink(w.dt),
+        .Sparks => w.step_sparks(w.dt),
+        .Liquid => w.liquid.step(w.liquid_rules(w.dt), w.field, w.strokes, mut w.ink, w.is_on(.InkOn), w.ramp, w.box),
+    }
+}
+
+priv fn World.step_forces(mut w: World, seconds: f32) {
     let real = if seconds.is_finite() { seconds.clamp(0.0, 0.04) } else { 0.0 }
     let dt = real * w.dial(.Speed)
     w.time += dt.to_f64()
+    w.dt = dt
     w.settle(dt)
     if dt < 0.00001 { return }
     let time = w.time.rem_euclid(36000.0).to_f32()
@@ -374,6 +394,9 @@ pub fn World.step(mut w: World, seconds: f32) {
     }, w.props, w.box)
     w.gather_strokes(dt)
     w.emit(dt)
+}
+
+priv fn World.step_ink(mut w: World, dt: f32) {
     let inky = w.is_on(.InkOn)
     // Walls are drawn into the ink's grid even while the ink itself is off.
     if inky || w.strokes.any({ s => s.tool is .Wall | .Erase }) { w.ink.brush(w.strokes, w.ramp, dt) }
@@ -386,6 +409,9 @@ pub fn World.step(mut w: World, seconds: f32) {
             weight: w.dial(.InkWeight), memory: w.dial(.PressureMemory), passes, gravity: w.down(),
         }, w.field, w.strokes, w.props)
     }
+}
+
+priv fn World.step_sparks(mut w: World, dt: f32) {
     if w.sparks.len() > 0 {
         let swarm: Option<SwarmRules> = if w.is_on(.SwarmOn) {
             .Some(SwarmRules {
@@ -394,7 +420,6 @@ pub fn World.step(mut w: World, seconds: f32) {
                 core: w.dial(.SwarmCore), limit: w.dial(.SwarmLimit).to_u64(),
             })
         } else { .None }
-        w.sparks.step(w.spark_rules(dt), swarm, w.field, w.strokes, mut w.ink, inky, w.ramp, w.box, mut w.dice)
+        w.sparks.step(w.spark_rules(dt), swarm, w.field, w.strokes, mut w.ink, w.is_on(.InkOn), w.ramp, w.box, mut w.dice)
     }
-    w.liquid.step(w.liquid_rules(dt), w.field, w.strokes, mut w.ink, inky, w.ramp, w.box)
 }

@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Eddy fluid playground</title>
-<meta name="claude:search" content="Eddy is a touch playground for flowing ink, liquid and particle swarms. Drag to stir, pour and swirl, place fountains, magnets and whirlpools, and tune well over a hundred live settings. Save looks as presets and share them as short codes.">
+<title>Eddy particle playground</title>
+<meta name="claude:search" content="Eddy is a touch playground for particles, liquid and flowing ink. Drag to stir, pour and swirl, place fountains, magnets and whirlpools, and tune well over a hundred live settings. Save looks as presets and share them as short codes.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#050607">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -15,13 +15,14 @@
 </head>
 <body>
 <main id="app">
-  <canvas id="stage" role="img" aria-label="Fluid and particle playground. Drag to play."></canvas>
+  <canvas id="stage" role="img" aria-label="Particle and fluid playground. Drag to play."></canvas>
   <div id="marks"></div>
   <div id="top">
     <div class="cluster">
       <button class="round" id="undo" type="button" aria-label="Undo" disabled></button>
       <button class="round" id="redo" type="button" aria-label="Redo" disabled></button>
     </div>
+    <button id="fps" type="button"><span><b id="rate">&ndash;</b> fps</span><span><b id="tally">0</b> particles</span></button>
     <div class="cluster">
       <button class="round" id="ear" type="button" aria-label="Microphone is on. Turn it off" hidden></button>
       <button class="round" id="pause" type="button" aria-label="Pause" aria-pressed="false"></button>
@@ -31,6 +32,7 @@
   <div id="low">
     <div id="toast" role="status" aria-live="polite" hidden></div>
     <nav id="dock" aria-label="Playground">
+      <div id="layers" role="group" aria-label="What is on screen"></div>
       <div id="tools" role="radiogroup" aria-label="What your finger does"></div>
       <div id="actions">
         <button class="wide" id="open-presets" type="button" aria-expanded="false" aria-controls="sheet">Presets</button>
@@ -61,6 +63,7 @@
 {{engine.js}}
 {{picture.js}}
 {{panel.js}}
+{{meter.js}}
 {{app.js}}
 </script>
 </body>
