@@ -14,6 +14,7 @@ const app = {
 
   async begin() {
     this.stage = $('stage')
+    this.gate = capability('permissions')
     this.engine = await Engine.load($('simulation').textContent.trim())
     $('simulation').remove()
     this.schema = this.engine.schema()
@@ -33,7 +34,7 @@ const app = {
     try { window.claude?.hot?.snapshot?.(() => ({ code: this.code() })) } catch { /* not inside claude.ai */ }
     document.addEventListener('visibilitychange', () => { if (document.hidden) this.keep() })
     setInterval(() => this.keep(), 4000)
-    if (!memory.get(KEEP)) this.say('Drag anywhere to stir')
+    if (!this.resume() && !memory.get(KEEP)) this.say('Drag anywhere to stir')
     this.last = performance.now()
     requestAnimationFrame(t => this.frame(t))
   },
@@ -213,7 +214,7 @@ const app = {
     this.chosen = -1
     this.sync()
     this.refresh(true)
-    if (this.value('tilt') > .5 && !this.leaning && this.canLean()) this.say('This one pours when you tilt the phone', 'Turn on', () => this.lean())
+    this.resume()
   },
   surprise() {
     this.checkpoint()
@@ -298,7 +299,7 @@ const app = {
   // ---- Controls
 
   controls() {
-    for (const [id, name] of Object.entries({ undo: 'undo', redo: 'redo', pause: 'pause', hide: 'hide', surprise: 'surprise', photo: 'photo', clear: 'clear', find: 'find', close: 'close' })) $(id).innerHTML = icon(name)
+    for (const [id, name] of Object.entries({ undo: 'undo', redo: 'redo', pause: 'pause', hide: 'hide', surprise: 'surprise', photo: 'photo', clear: 'clear', find: 'find', close: 'close', ear: 'ear' })) $(id).innerHTML = icon(name)
     const tools = $('tools')
     this.schema.tools.split(',').forEach((name, n) => tools.append(el('button', { type: 'button', role: 'radio', 'aria-checked': n === 0, text: name, onclick: e => {
       this.tool = n
@@ -479,36 +480,52 @@ const app = {
 
   canLean() { return 'DeviceMotionEvent' in window && matchMedia('(pointer: coarse)').matches },
 
-  // Feeds the phone's own gravity in. Needs a tap on iPhone, and Safari rather than an app's
-  // built-in browser.
+  // Feeds the phone's own gravity in. An iPhone only answers its question inside the tap itself, so
+  // that comes first. On claude.ai the site also has to let motion through: saying yes there
+  // reloads the page, and `resume` picks up from it.
   async lean() {
     if (this.leaning) return
-    const sorry = () => { this.leaning = false; this.say('Tilt isn\u2019t available here. Open this page in Safari and allow motion') }
-    if (!('DeviceMotionEvent' in window)) return sorry()
+    const stop = text => { this.leaning = false; this.say(text) }
+    const absent = 'Tilt isn\u2019t available here. Open this page in Safari and allow motion'
+    if (!('DeviceMotionEvent' in window)) return stop(absent)
     this.leaning = true
-    try {
-      const asked = DeviceMotionEvent.requestPermission ? DeviceMotionEvent.requestPermission() : 'granted'
-      capability('permissions').then(p => p?.request?.(['motion'])).catch(() => {})
-      if (await asked !== 'granted') return sorry()
-    } catch { return sorry() }
+    this.keep()
+    const ask = DeviceMotionEvent.requestPermission
+    const answer = ask ? await ask.call(DeviceMotionEvent).catch(() => 'blocked') : 'blocked'
+    if (answer === 'denied') return stop('Tilt is off for this page. Close it and open it again to be asked')
+    if (answer === 'blocked') {
+      const gate = await this.gate
+      try {
+        if (await gate?.state?.('motion') === 'unavailable') return stop(absent)
+        await gate?.request?.(['motion'])
+      } catch { return stop(absent) }
+      if (ask) {
+        if (!gate) return stop(absent)
+        this.leaning = false
+        return this.say('Motion is allowed now', 'Start tilting', () => this.lean())
+      }
+    }
     // iPhones report the pull itself; other phones report the push that answers it.
     const sign = /iP(hone|ad|od)|Macintosh/.test(navigator.userAgent) ? 1 : -1
     let heard = false
-    addEventListener('devicemotion', e => {
+    const feel = e => {
       const g = e.accelerationIncludingGravity
       if (!g || g.x === null) return
       heard = true
       const turn = -(screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI / 180
       const x = g.x * sign / 9.81, y = -g.y * sign / 9.81
       this.engine.code.eddy_lean(this.engine.world, x * Math.cos(turn) - y * Math.sin(turn), x * Math.sin(turn) + y * Math.cos(turn))
-    })
-    setTimeout(() => { if (!heard) sorry() }, 1200)
+    }
+    addEventListener('devicemotion', feel)
+    setTimeout(() => { if (!heard) { removeEventListener('devicemotion', feel); stop(absent) } }, 1200)
   },
 
-  // Loudness for knobs that follow sound. Nothing is recorded or sent anywhere.
+  // Loudness for knobs that follow sound. Nothing is recorded or sent anywhere, and the button at
+  // the top shows that the microphone is on and turns it off.
   async listen() {
     if (this.hearing) return
     this.hearing = true
+    this.keep()
     try {
       const sound = new (window.AudioContext || window.webkitAudioContext)()
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
@@ -517,17 +534,36 @@ const app = {
       meter.fftSize = 1024
       sound.createMediaStreamSource(stream).connect(meter)
       let level = 0, loudest = .05
-      setInterval(() => {
+      const beat = setInterval(() => {
         meter.getFloatTimeDomainData(wave)
         const now = Math.sqrt(wave.reduce((sum, v) => sum + v * v, 0) / wave.length)
         loudest = Math.max(loudest * .9985, now, .02)
         level = Math.max(now / loudest, level * .86)
         this.engine.code.eddy_hear(this.engine.world, level)
       }, 16)
+      $('ear').hidden = false
+      $('ear').onclick = () => {
+        clearInterval(beat)
+        for (const track of stream.getTracks()) track.stop()
+        sound.close()
+        this.engine.code.eddy_hear(this.engine.world, 0)
+        $('ear').hidden = true
+        this.hearing = false
+        this.say('The microphone is off')
+      }
     } catch {
       this.hearing = false
       this.say('The microphone isn\u2019t available here. Open this page in Safari and allow it')
     }
+  },
+
+  // A look can call for the phone's motion or its microphone, and both need a tap to begin.
+  resume() {
+    const sound = this.schema.waves.split(',').indexOf('Sound')
+    if (this.value('tilt') > .5 && !this.leaning && this.canLean()) this.say('This look pours when you tilt the phone', 'Turn on', () => this.lean())
+    else if (!this.hearing && this.knobs.some(k => k.wave === sound)) this.say('This look moves to sound', 'Turn on', () => this.listen())
+    else return false
+    return true
   },
 
   async develop(blob) {
@@ -537,7 +573,7 @@ const app = {
     const save = $('shot-save'), files = await capability('downloads')
     save.hidden = !files
     save.onclick = async () => {
-      try { await files.save({ filename: `eddy-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.png`, data: blob }) } catch { this.say('Couldn\u2019t save it. Press and hold the picture instead') }
+      try { await files.save({ filename: `eddy-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.png`, data: blob }) } catch (error) { if (error?.code !== 'declined') this.say('Couldn\u2019t save it. Press and hold the picture instead') }
     }
   },
 }

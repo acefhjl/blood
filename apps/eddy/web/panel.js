@@ -11,6 +11,7 @@ const ICONS = {
   photo: '<path d="M4 8.500A1.500 1.500 0 0 1 5.500 7H8l1.500-2.500h5L16 7h2.500A1.500 1.500 0 0 1 20 8.500v9a1.500 1.500 0 0 1-1.500 1.500h-13A1.500 1.500 0 0 1 4 17.500z"/><circle cx="12" cy="13" r="3.500"/>',
   clear: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
   find: '<circle cx="11" cy="11" r="6"/><path d="m15.500 15.500 4 4"/>',
+  ear: '<rect x="9" y="3.500" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v2.500"/>',
   close: '<path d="m6.500 6.500 11 11M17.500 6.500l-11 11"/>',
   more: '<path d="M4 12h2.500c1.500 0 2-6 3.500-6s2.500 12 4 12 2-6 3.500-6H20"/>',
   Fountain: '<path d="M12 20V9M12 9C12 6 9.500 5 8 5.500S5.500 8 5.500 10M12 9c0-3 2.500-4 4-3.500s2.500 2.500 2.500 4.500M8 20h8"/>',
@@ -283,5 +284,6 @@ function presetsPage(app, page) {
   text.value = app.code()
   page.append(text, el('div', { class: 'line' },
     el('button', { class: 'wide', type: 'button', text: 'Copy', onclick: () => app.copy(text) }),
-    el('button', { class: 'wide', type: 'button', text: 'Open', onclick: () => app.playCode(text.value.trim(), null) })))
+    el('button', { class: 'wide', type: 'button', text: 'Open', onclick: () => app.playCode(text.value.trim(), null) })),
+    el('claude-share'))
 }
